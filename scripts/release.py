@@ -60,7 +60,7 @@ def bump_version(version: str) -> None:
         raise SystemExit(f"Invalid version: {version}")
     replace_file("app.py", r'^APP_VERSION = "[^"]+"$', f'APP_VERSION = "{version}"', 1)
     replace_file("README.md", r"^当前版本：`\d+\.\d+\.\d+`", f"当前版本：`{version}`", 1)
-    replace_file("tests/test_app.py", r'(state\["version"\], ")[^"]+', rf"\g<1>{version}", 1)
+    # 测试断言直接读 APP_VERSION，没有版本字面量需要替换。
 
 
 def changelog(version: str) -> None:

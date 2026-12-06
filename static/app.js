@@ -5,6 +5,7 @@ const appState = {
   historyYear: new Date().getFullYear(),
   historyMonth: new Date().getMonth(),
   editorKind: null,
+  editorOriginalKind: null,
   editorId: null,
   selectedIcon: null,
   accountEditId: null,
@@ -12,15 +13,12 @@ const appState = {
   announcementPopupTimer: null,
   taskEditId: null,
   bindingChildId: null,
-  ruleSource: { earn: null, deduct: null },
   analytics: null,
   analyticsScope: "all",
-  analyticsPieKind: "earn",
   analyticsUnit: "week",
-  analyticsPeriods: 8,
-  analyticsKind: "earn",
   settlePeriodUnit: "",
   targetStatus: null,
+  monthlyStats: null,
 };
 
 let confirmResolver = null;
@@ -132,7 +130,11 @@ function signed(value) {
 }
 
 function isQuantityItem(item, kind) {
-  return kind === "earn" && item?.target_measure === "quantity";
+  return kind === "earn" && item?.item_type !== "deadline" && item?.item_type !== "duration" && item?.target_measure === "quantity";
+}
+
+function isTimedItem(item) {
+  return item?.item_type === "deadline" || item?.item_type === "duration";
 }
 
 function entryAmountText(entry) {
@@ -264,7 +266,7 @@ function updateAccountUi() {
   document.getElementById("account-label").textContent = user ? `${user.display_name} · ${isAdmin ? "管理账号" : "孩子账号"}` : "";
   setImageSource(document.getElementById("user-avatar"), avatarSource(user?.avatar), avatarFallback(user?.avatar));
   document.getElementById("nav-requests-label").textContent = isAdmin ? "审核" : "申请";
-  document.getElementById("nav-earn-label").textContent = isAdmin ? "加积分" : "赚积分";
+  document.getElementById("nav-earn-label").textContent = isAdmin ? "计分" : "赚积分";
   const selector = document.getElementById("child-select");
   const children = appState.data.children || [];
   if (isAdmin) {
@@ -314,7 +316,7 @@ async function loadSettlePeriods() {
 
 function navigate(page) {
   const isAdmin = appState.data?.user?.role === "admin";
-  const adminPages = ["deduct", "accounts", "settings", "targets"];
+  const adminPages = ["accounts", "settings", "targets"];
   if (adminPages.includes(page) && !isAdmin) page = "home";
   appState.page = page;
   document.querySelectorAll(".page").forEach((element) => element.classList.toggle("active", element.dataset.page === page));
@@ -357,18 +359,19 @@ function render() {
   renderAnnouncements();
   renderAchievements();
   renderAccounts();
-  renderRecords();
   updateCurrencyUi();
   updateCashExchangeDiscount();
   updateCashExchangePreview();
   syncAnalyticsScopeOptions();
-  syncPeriodCountOptions();
   if (appState.page === "targets") {
     // 格子量随数据变，每次整体重绘都作废缓存，让它按最新记录重取。
     appState.targetStatus = null;
     renderTargetSheets();
   }
-  if (appState.page === "analytics") loadAnalytics().catch((error) => showToast(error.message));
+  if (appState.page === "analytics") {
+    loadMonthlyStats().catch((error) => showToast(error.message));
+    loadAnalytics().catch((error) => showToast(error.message));
+  }
 }
 
 function activeAccount() {
@@ -404,7 +407,6 @@ function renderHome() {
   document.getElementById("total-points").textContent = Number(data.total_points || 0).toLocaleString("zh-CN");
   document.getElementById("total-money").textContent = `折合 ${moneyText(data.total_points)}`;
   document.getElementById("earn-target-name").textContent = account.display_name || "暂无孩子账号";
-  document.getElementById("deduct-target-name").textContent = account.display_name || "暂无孩子账号";
   document.getElementById("pending-action-label").textContent = `${pending} 条待处理`;
   document.querySelector(".hero-actions.admin-only")?.classList.toggle("hidden", user.role !== "admin" || !hasChild);
   document.getElementById("no-child-panel")?.classList.toggle("hidden", !(user.role === "admin" && !hasChild));
@@ -516,9 +518,9 @@ function renderItemList(container, items, kind, mode) {
     return;
   }
   const isExchange = kind === "exchange";
-  const tallyDate = mode === "admin" ? entryDate(kind) : localDate();
-  const backdated = mode === "admin" && entryBackdated(kind);
-  const actionText = isExchange ? "申请兑换" : mode === "child" ? "申请" : backdated ? "补录" : kind === "earn" ? "加积分" : "扣积分";
+  const tallyDate = mode === "admin" ? entryDate() : localDate();
+  const backdated = mode === "admin" && entryBackdated();
+  const actionText = isExchange ? "申请兑换" : mode === "child" ? "申请" : backdated ? "补录" : "计分";
   const actionClass = kind === "deduct" ? "button-danger" : isExchange ? "button-dark" : "button-primary";
   const pointSign = kind === "deduct" || isExchange ? "-" : "+";
   const canUndo = mode === "admin" && appState.data.user.role === "admin";
@@ -531,11 +533,26 @@ function renderItemList(container, items, kind, mode) {
     const byQuantity = isQuantityItem(item, kind);
     const badge = dayCount ? `<small class="count-badge">${pointSign}${dayCount}</small>` : "";
     const weekNote = weekTarget ? `<span class="week-chip">${targetPeriodText(item, true)} ${Number(item.week_count || 0)}/${weekTarget}</span>` : "";
-    const pointsNote = byQuantity ? "" : `<span class="item-points ${kind === "deduct" || isExchange ? "expense" : "income"}">${pointSign}${pointsText(actualPoints)}</span>`;
-    const quantityInput = byQuantity ? `<input class="qty-input" type="number" min="1" inputmode="numeric" placeholder="数量">` : "";
+    const pointClass = kind === "deduct" || isExchange ? "expense" : "income";
+    let pointsNote = byQuantity ? "" : `<span class="item-points ${pointClass}">${pointSign}${pointsText(actualPoints)}</span>`;
+    if (isTimedItem(item)) {
+      const late = pointsText(Math.abs(Number(item.late_points || 0)) || (kind === "deduct" ? actualPoints : 0));
+      const unit = Number(item.unit_minutes || 30);
+      const minutes = Number(item.target_minutes || 0);
+      if (item.item_type === "deadline") {
+        pointsNote = kind === "deduct"
+          ? `<span class="item-points ${pointClass}">超时-${late}</span>`
+          : `<span class="item-points ${pointClass}">${pointSign}${pointsText(actualPoints)} · 超时-${late}</span>`;
+      } else {
+        pointsNote = kind === "deduct"
+          ? `<span class="item-points ${pointClass}">满${minutes}分钟起每${unit}分钟-${pointsText(actualPoints)}</span>`
+          : `<span class="item-points ${pointClass}">每${unit}分钟${pointSign}${pointsText(actualPoints)} · 目标${minutes}分钟</span>`;
+      }
+    }
+    const quantityInput = byQuantity ? `<input class="qty-input" type="number" min="1" inputmode="numeric" placeholder="数量">` : isTimedItem(item) ? `<input class="duration-input" type="number" min="1" inputmode="numeric" placeholder="用时（分钟）">` : "";
     const noteInput = mode === "admin" && !isExchange ? `<input class="note-input" type="text" maxlength="24" placeholder="原因">` : "";
     const undoTarget = canUndo ? undoTargetFor(kind, item.id, tallyDate) : null;
-    const undoButton = undoTarget ? `<button class="button button-small button-outline-danger row-undo" data-action="undo" data-id="${undoTarget.id}" title="撤销${RECORD_SOURCE_LABEL[undoTarget.source] || (kind === "earn" ? "加积分" : "扣积分")}" type="button">撤销</button>` : "";
+    const undoButton = undoTarget ? `<button class="button button-small button-outline-danger row-undo" data-action="undo" data-id="${undoTarget.id}" title="撤销${RECORD_SOURCE_LABEL[undoTarget.source] || "计分"}" type="button">撤销</button>` : "";
     return `<div class="list-row"><div class="item-info"><div class="project-visual-wrap">${iconMarkup(item.icon, kind)}</div><div><strong>${escapeHtml(item.name)}</strong>${pointsNote}${benefitNote}${weekNote}</div></div>${quantityInput}${noteInput}${undoButton}<button class="button button-small ${actionClass}" data-action="${kind}" data-id="${item.id}" type="button">${actionText}${badge}</button></div>`;
   }).join("");
 }
@@ -548,35 +565,13 @@ function renderManagement() {
   renderBindingPanel();
 }
 
-// 选中孩子和「抄自」来源要先定下来：项目行和来源下拉共用同一份状态，后渲染的那个否则拿到旧值。
 function syncBindingSelection() {
   const children = appState.data.children || [];
   const keep = children.find((child) => Number(child.id) === Number(appState.bindingChildId));
   appState.bindingChildId = keep ? Number(keep.id) : Number(appState.data.active_child_id || children[0]?.id) || null;
-  const sources = ruleSourceChildren();
-  ["earn", "deduct"].forEach((kind) => {
-    const source = sources.find((child) => Number(child.id) === appState.ruleSource[kind]) || sources[0];
-    appState.ruleSource[kind] = source ? Number(source.id) : null;
-  });
 }
 
-function ruleSourceChildren() {
-  return (appState.data.children || []).filter((child) => Number(child.id) !== Number(appState.bindingChildId));
-}
-
-const BINDING_KIND_LABELS = { earn: "加积分项目", deduct: "扣积分项目", reward: "兑换奖励" };
-
-function renderRuleSync() {
-  const sources = ruleSourceChildren();
-  ["earn", "deduct"].forEach((kind) => {
-    const box = document.querySelector(`.rule-sync[data-rule-kind="${kind}"]`);
-    if (!box) return;
-    box.classList.toggle("hidden", !sources.length || !libraryItems(kind).length);
-    const select = box.querySelector(".rule-sync-source");
-    select.innerHTML = sources.map((child) => `<option value="${child.id}">${escapeHtml(child.display_name)}</option>`).join("");
-    select.value = String(appState.ruleSource[kind] ?? "");
-  });
-}
+const ITEM_KIND_LABEL = { earn: "加分项目", deduct: "扣分项目", reward: "兑换奖励" };
 
 function renderBindingPanel() {
   const picker = document.getElementById("binding-children");
@@ -588,7 +583,6 @@ function renderBindingPanel() {
     picker.innerHTML = "";
     grid.innerHTML = `<div class="empty-state">请先创建孩子账号</div>`;
     summary.textContent = "";
-    renderRuleSync();
     return;
   }
   const selected = appState.bindingChildId;
@@ -604,26 +598,9 @@ function renderBindingPanel() {
       return `<button class="chip-button binding-pill ${off ? "chip-off" : "chip-on"}" data-action="toggle-binding" data-child="${selected}" data-kind="${kind}" data-id="${item.id}" data-enabled="${off ? 1 : 0}" aria-pressed="${off ? "false" : "true"}" type="button">${escapeHtml(item.name)}</button>`;
     }).join("");
     excludedTotal += items.length - boundCount;
-    return `<div class="binding-group"><h3>${BINDING_KIND_LABELS[kind]}<span class="binding-group-count">${boundCount}/${items.length}</span></h3>${pills || `<div class="empty-state">项目库为空</div>`}</div>`;
+    return `<div class="binding-group"><h3>${ITEM_KIND_LABEL[kind]}<span class="binding-group-count">${boundCount}/${items.length}</span></h3>${pills || `<div class="empty-state">项目库为空</div>`}</div>`;
   }).join("");
   summary.textContent = excludedTotal ? `已排除 ${excludedTotal} 项` : "全部已绑定";
-  renderRuleSync();
-}
-
-// 规则是逐孩子的一层，所以「抄」是把源孩子在这个项目上的生效规则，存成上方选中孩子的副本。
-async function copyRule(kind, itemId) {
-  const target = Number(appState.bindingChildId);
-  const source = Number(appState.ruleSource[kind]);
-  if (!target || !source) return;
-  try {
-    appState.data = await api(`/api/item-rules/${target}`, {
-      method: "PUT",
-      body: JSON.stringify({ action: "copy", kind, item_id: Number(itemId), copy_from: source }),
-    });
-    // 应答里已经带了完整状态，所以重新渲染一次就够——不用再拉一次。
-    render();
-    showToast(`已把${childName(source)}的规则抄给${childName(target)}`);
-  } catch (error) { showToast(error.message); }
 }
 
 async function resetRule(kind, itemId) {
@@ -764,7 +741,16 @@ function ruleSummary(item, kind, withPoints = false) {
   const base = Math.abs(Number(item.points) || 0);
   const byQuantity = isQuantityItem(item, kind);
   // 数量口径要达标才给完成分，那一笔由下面的「达标」项说明；次数口径每提交一次就结算。
-  if (withPoints && base && !byQuantity) parts.push(`每次${deduct ? "-" : "+"}${base}`);
+  if (isTimedItem(item)) {
+    const late = Number(item.late_points || 0) || (deduct ? base : 0);
+    const unit = Number(item.unit_minutes || 30);
+    const minutes = Number(item.target_minutes || 0);
+    if (item.item_type === "deadline") {
+      parts.push(deduct ? `按时不扣分 · 超时-${late}` : `按时${withPoints ? `+${base}` : "完成"} · 超时-${late}`);
+    } else {
+      parts.push(deduct ? `满${minutes}分钟起每${unit}分钟-${base}` : `每${unit}分钟${withPoints ? `+${base}` : "计分"} · 满${minutes}分钟达标`);
+    }
+  } else if (withPoints && base && !byQuantity) parts.push(`每次${deduct ? "-" : "+"}${base}`);
   if (target) {
     const bonusEvery = Number(item.bonus_every || 1);
     parts.push(targetTallyText(item, kind));
@@ -798,7 +784,6 @@ function renderManageList(elementId, items, kind) {
   const isExpense = kind === "deduct" || kind === "reward";
   const childTotal = (appState.data.children || []).length;
   const childId = appState.bindingChildId;
-  const source = kind === "reward" ? null : appState.ruleSource[kind];
   container.innerHTML = items.length ? items.map((base) => {
     const item = effectiveItem(childId, kind, base);
     const bound = boundChildCount(kind, item.id);
@@ -807,8 +792,7 @@ function renderManageList(elementId, items, kind) {
     const rule = kind === "reward" ? "" : ruleSummary(item, kind);
     const pointsNote = isQuantityItem(item, kind) ? "" : `<span class="item-points ${isExpense ? "expense" : "income"}">${isExpense ? "-" : "+"}${pointsText(Math.abs(Number(item.points)))}</span>`;
     const handle = `<button class="drag-handle" type="button" aria-label="拖动排序">⠿</button>`;
-    const copyButton = source ? `<button class="button button-small button-outline rule-copy" data-action="copy-rule" data-kind="${kind}" data-id="${item.id}" title="把${escapeHtml(childName(source))}的规则抄给${escapeHtml(childName(childId))}" type="button">抄</button>` : "";
-    const rowActions = `${copyButton}<button class="button button-small button-outline" data-action="edit" data-kind="${kind}" data-id="${item.id}" type="button">编辑</button><button class="button button-small button-outline-danger" data-action="delete" data-kind="${kind}" data-id="${item.id}" type="button">删除</button>`;
+    const rowActions = `<button class="button button-small button-outline" data-action="edit" data-kind="${kind}" data-id="${item.id}" type="button">编辑</button><button class="button button-small button-outline-danger" data-action="delete" data-kind="${kind}" data-id="${item.id}" type="button">删除</button>`;
     return `<div class="list-row manage-row" data-kind="${kind}" data-id="${item.id}"><div class="item-info">${handle}<div class="project-visual-wrap">${iconMarkup(item.icon, kind)}</div><div><div class="item-head"><strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong><div class="row-actions">${rowActions}</div></div><div class="item-meta">${chip}${ownChip}${pointsNote}</div>${rule ? `<span class="item-note">${rule}</span>` : ""}</div></div></div>`;
   }).join("") : `<div class="empty-state">项目库为空，点击右上角新增系统项目。</div>`;
 }
@@ -1102,33 +1086,39 @@ function undoTargetFor(kind, itemId, date) {
   return rows.find((record) => !RECORD_SOURCE_LABEL[record.source]) || rows[0];
 }
 
-function renderRecords() {
-  const weekGrid = document.getElementById("records-week-grid");
-  if (!weekGrid) return;
-  renderWeekGrid(weekGrid, "records-week-title");
-  document.getElementById("selected-day-title").textContent = `${appState.selectedDate} 每日记录`;
-  const records = recordsFor(appState.selectedDate);
-  document.getElementById("day-records").innerHTML = records.length ? records.map((record) => {
-    const label = RECORD_SOURCE_LABEL[record.source] || "";
-    return `<div class="record-row"><div><strong>${escapeHtml(record.title)}</strong>${label ? `<span class="record-source">${label}</span>` : ""}<span>${escapeHtml(record.time)}</span></div><strong class="record-amount ${record.type}">${entryAmountText(record)}</strong></div>`;
-  }).join("") : `<div class="empty-state">当日无积分记录</div>`;
+// 月度表逐月取数：records 只带当前孩子，按人统计必须走独立接口。
+let monthlyRequestId = 0;
+async function loadMonthlyStats() {
+  const requestId = ++monthlyRequestId;
+  const data = await api(`/api/monthly-stats?year=${appState.historyYear}&month=${appState.historyMonth + 1}`);
+  if (requestId !== monthlyRequestId) return;
+  appState.monthlyStats = data;
   renderHistory();
 }
 
 function renderHistory() {
-  const year = appState.historyYear;
-  const month = appState.historyMonth;
-  document.getElementById("history-month-label").textContent = `${year}年${month + 1}月`;
-  const first = new Date(year, month, 1);
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const data = appState.monthlyStats;
+  if (!data) return;
+  document.getElementById("history-month-label").textContent = `${data.year}年${data.month}月`;
+  const days = data.days;
+  const children = data.children || [];
+  const today = localDate();
+  const first = new Date(`${days[0]}T00:00:00`);
   const startPadding = (first.getDay() || 7) - 1;
-  const daily = new Map();
-  (appState.data.records || []).forEach((record) => daily.set(record.date, (daily.get(record.date) || 0) + Number(record.amount)));
-  let cells = Array.from({ length: startPadding }, () => `<div class="month-day"></div>`).join("");
-  for (let day = 1; day <= daysInMonth; day += 1) {
-    const value = daily.get(`${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`) || 0;
-    cells += `<div class="month-day${day === new Date().getDate() && month === new Date().getMonth() && year === new Date().getFullYear() ? " today" : ""}"><span>${day}</span><strong>${value ? signed(value) : ""}</strong></div>`;
-  }
+  let cells = Array.from({ length: startPadding }, () => `<div class="month-day empty"></div>`).join("");
+  days.forEach((date, index) => {
+    const day = Number(date.slice(8));
+    const isToday = date === today;
+    const people = children.map((child) => {
+      const gained = Number(child.gained[index] || 0);
+      const lost = Number(child.lost[index] || 0);
+      if (!gained && !lost) return "";
+      const net = gained - lost;
+      const netText = net > 0 ? `+${net}` : net < 0 ? `−${Math.abs(net)}` : "0";
+      return `<div class="month-person"><span class="month-person-name">${escapeHtml(child.name)}</span><strong class="${net > 0 ? "up" : net < 0 ? "down" : ""}" title="+${gained} / −${lost}">${netText}</strong></div>`;
+    }).join("");
+    cells += `<div class="month-day${isToday ? " today" : ""}"><span class="month-day-num">${day}</span>${people}</div>`;
+  });
   document.getElementById("history-calendar").innerHTML = `<div class="month-calendar"><div class="month-weekdays">${dayNames.map((name) => `<span>${name.slice(1)}</span>`).join("")}</div><div class="month-days">${cells}</div></div>`;
 }
 
@@ -1184,7 +1174,12 @@ function renderAnalyticsSummary(data) {
   }).join("");
 }
 
-const PERIOD_OPTIONS = { day: [7, 14, 31], week: [4, 8, 12], month: [3, 6, 12], quarter: [2, 4, 8] };
+// 期数跟着时间范围走：覆盖 days 天所需的自然窗口数；至少 2 期让表格有对比，封顶避免过宽。
+const PERIOD_DAYS = { day: 1, week: 7, month: 30, quarter: 90 };
+const PERIOD_CAPS = { day: 7, week: 12, month: 12, quarter: 8 };
+function periodsForRange(days, unit) {
+  return Math.max(2, Math.min(Math.ceil(days / (PERIOD_DAYS[unit] || 7)), PERIOD_CAPS[unit] || 12));
+}
 
 function periodHeadText(unit, start) {
   if (unit === "month") return `${Number(start.slice(5, 7))}月`;
@@ -1200,19 +1195,23 @@ function periodCellMarkup(cell) {
   // 窗口可能只罚分而里面一条记录都没有，所以只在确实有完成时才显示计数。
   const done = cell.count || cell.quantity ? (cell.measure === "quantity" ? `${cell.quantity}个` : `${cell.count}次`) : "";
   const coins = cell.coins ? `<em class="${cell.coins > 0 ? "up" : "down"}">${signed(cell.coins)}</em>` : "";
-  const payout = cell.payout ? `<em class="payout ${cell.payout > 0 ? "up" : "down"}">${signed(cell.payout)}</em>` : "";
+  const payout = cell.payout ? `<em class="${cell.payout > 0 ? "up" : "down"}">${signed(cell.payout)}</em>` : "";
   if (!done && !coins && !payout) return "<td></td>";
-  return `<td class="period-cell">${done ? `<span>${done}</span>` : ""}${coins}${payout}</td>`;
+  return `<td class="period-cell">${[done ? `<span>${done}</span>` : "", coins, payout].filter(Boolean).join("，")}</td>`;
 }
 
 function renderItemPeriods(data = appState.analytics) {
   const table = data?.item_periods;
   if (!table) return;
-  const rows = table.items?.[appState.analyticsKind] || [];
+  // 加分与扣分同屏：名称前缀标明方向，不再按页签切换。
+  const rows = [
+    ...(table.items?.earn || []).map((item) => ({ ...item, sign: "+" })),
+    ...(table.items?.deduct || []).map((item) => ({ ...item, sign: "−" })),
+  ];
   const other = table.other || {};
   const children = table.children || [];
   document.getElementById("period-head").innerHTML = matrixHead(children);
-  document.getElementById("period-body").innerHTML = rows.map((item) => `<tr><th class="period-name">${escapeHtml(item.name)}</th>${
+  document.getElementById("period-body").innerHTML = rows.map((item) => `<tr><th class="period-name"><span class="direction-sign ${item.sign === "+" ? "up" : "down"}">${item.sign}</span>${escapeHtml(item.name)}</th>${
     item.cells.map(periodCellMarkup).join("")
   }</tr>`).join("");
   const coinsText = other.gained ? `<em class="up">+${other.gained}</em>` : "";
@@ -1220,14 +1219,14 @@ function renderItemPeriods(data = appState.analytics) {
   document.getElementById("period-foot").innerHTML = other.count
     ? `<tr><th class="period-name">兑换与其他</th><td colspan="${children.length || 1}">${other.count} 笔 ${coinsText}${lostText}</td></tr>`
     : "";
-  const payoutLines = rows.map((item) => item.cells.map((cell, index) => {
-    if (!cell || !cell.detail || !cell.detail.length) return "";
-    const who = escapeHtml(children[index]?.display_name || "");
-    return cell.detail.map((entry) => `<div class="payout-line"><small>${periodHeadText(table.unit, entry.start)}</small><small>${who}</small><span>${escapeHtml(entry.title)}</span><em>${RECORD_SOURCE_LABEL[entry.source] || ""}</em><strong class="${entry.amount > 0 ? "up" : "down"}">${signed(entry.amount)}</strong></div>`).join("");
-  }).join("")).join("");
+  const misses = table.misses || [];
+  document.getElementById("miss-head").innerHTML = matrixHead(children);
+  document.getElementById("miss-body").innerHTML = misses.map((miss) => {
+    const sign = miss.kind === "deduct" ? "−" : "+";
+    return `<tr><th class="period-name"><span class="direction-sign ${sign === "+" ? "up" : "down"}">${sign}</span>${escapeHtml(miss.name)}</th>${miss.cells.map((amount) => amount ? `<td class="period-cell"><em class="down">${signed(amount)}</em></td>` : "<td></td>").join("")}</tr>`;
+  }).join("");
   const payoutBlock = document.getElementById("period-payouts");
-  payoutBlock.classList.toggle("hidden", !payoutLines);
-  payoutBlock.querySelector(".payout-list").innerHTML = payoutLines;
+  payoutBlock.classList.toggle("hidden", !misses.length);
   document.querySelector("[data-period-note]").textContent = `近 ${table.periods.length} ${UNIT_MULTI_TEXT[table.unit]} · `;
   const empty = !rows.length && !other.count;
   document.getElementById("period-empty").classList.toggle("hidden", !empty);
@@ -1250,7 +1249,13 @@ const RING_ALPHA = ["", "cc", "99", "7a"];
 
 function renderAnalyticsPie(data = appState.analytics) {
   if (!data) return;
-  const pieItems = (data.projects || {})[appState.analyticsPieKind] || [];
+  // 得分、扣分、兑换同屏：名称带方向前缀，扇区仍按绝对值占比。
+  const projects = data.projects || {};
+  const pieItems = [
+    ...(projects.earn || []).map((item) => ({ ...item, sign: "+" })),
+    ...(projects.deduct || []).map((item) => ({ ...item, sign: "−" })),
+    ...(projects.reward || []).map((item) => ({ ...item, sign: "−" })),
+  ];
   const top = pieItems.slice(0, 8);
   const rest = pieItems.slice(8);
   const merged = {};
@@ -1260,7 +1265,8 @@ function renderAnalyticsPie(data = appState.analytics) {
     kid.total += stat.total;
   }));
   const pieData = [...top, ...(rest.length ? [{
-    name: "其他",
+    name: "其他（含加减分）",
+    sign: "",
     total: rest.reduce((sum, item) => sum + item.total, 0),
     count: rest.reduce((sum, item) => sum + item.count, 0),
     children: merged,
@@ -1281,7 +1287,7 @@ function renderAnalyticsPie(data = appState.analytics) {
   createChart("pie", "chart-pie", {
     type: "doughnut",
     data: {
-      labels: pieData.map((item) => item.name),
+      labels: pieData.map((item) => `${item.sign || ""}${item.name}`),
       datasets: rings.map((ring, index) => ({
         label: ring.name,
         data: pieData.map((item) => (ring.id === null ? item.total : Math.abs(item.children?.[ring.id]?.total || 0))),
@@ -1349,10 +1355,11 @@ let analyticsRequestId = 0;
 async function loadAnalytics() {
   const requestId = ++analyticsRequestId;
   const days = Number(document.getElementById("analytics-range")?.value || 30);
+  const periods = periodsForRange(days, appState.analyticsUnit);
   const params = new URLSearchParams({
     days: String(days),
     unit: appState.analyticsUnit,
-    periods: String(appState.analyticsPeriods),
+    periods: String(periods),
   });
   if (appState.data.user.role === "admin" && appState.analyticsScope && appState.analyticsScope !== "all") {
     params.set("account_id", appState.analyticsScope);
@@ -1361,13 +1368,6 @@ async function loadAnalytics() {
   if (requestId !== analyticsRequestId) return;
   appState.analytics = data;
   renderAnalytics();
-}
-
-function syncPeriodCountOptions() {
-  const options = PERIOD_OPTIONS[appState.analyticsUnit] || PERIOD_OPTIONS.week;
-  if (!options.includes(appState.analyticsPeriods)) appState.analyticsPeriods = options[Math.floor(options.length / 2)];
-  document.getElementById("period-count").innerHTML = options.map((value) => `<option value="${value}">${value} 期</option>`).join("");
-  document.getElementById("period-count").value = String(appState.analyticsPeriods);
 }
 
 function syncAnalyticsScopeOptions() {
@@ -1466,18 +1466,25 @@ function targetSheetModel() {
   };
 }
 
-function targetCellText(row, count) {
-  // 空档一律留白，让打印出来的人自己填。
-  if (!count) return "";
+const TARGET_MISS_CHECK = "○";
+const TARGET_MISS_COUNT = "0";
+
+function targetCellText(row, count, markMissing) {
+  // 关闭「显示完成情况」或数据未到时留白给人手写；打开且已加载时把空档标成未完成。
+  if (!count) {
+    if (!markMissing) return "";
+    return !isQuantityItem(row.item, row.kind) && Number(row.item.count_days_once) ? TARGET_MISS_CHECK : TARGET_MISS_COUNT;
+  }
   // 三档计量只在这一处判：数量项目写量，「同一天多次只算 1 次」的写勾/叉，其余写次数。
   if (isQuantityItem(row.item, row.kind) || !Number(row.item.count_days_once)) return String(count);
   return row.kind === "earn" ? "✓" : "✗";
 }
 
 function targetRowCells(model, sheetId, row) {
-  const cache = model.status && appState.targetStatus?.key === model.key ? appState.targetStatus.cells : {};
+  const loaded = model.status && appState.targetStatus?.key === model.key;
+  const cache = loaded ? appState.targetStatus.cells : {};
   const counts = ((cache[String(sheetId)] || {})[row.key]) || [];
-  return model.columns.map((_column, index) => targetCellText(row, counts[index]));
+  return model.columns.map((_column, index) => targetCellText(row, counts[index], loaded));
 }
 
 function targetStatusPayload(model) {
@@ -1517,7 +1524,12 @@ function renderTargetSheets() {
     .map((row) => {
       const texts = targetRowCells(model, sheet.child.id, row);
       return `<tr><th class="sheet-name">${escapeHtml(row.item.name)}</th><td class="sheet-rule">${escapeHtml(row.rule)}</td>${model.columns
-        .map((column, index) => `<td class="${column.weekend ? "weekend" : ""}${texts[index] ? ` done-${row.kind}` : ""}">${texts[index]}</td>`)
+        .map((column, index) => {
+          const text = texts[index];
+          const missed = text === TARGET_MISS_CHECK || text === TARGET_MISS_COUNT;
+          const cls = [column.weekend ? "weekend" : "", text && !missed ? `done-${row.kind}` : "", missed ? "not-done" : ""].filter(Boolean).join(" ");
+          return `<td class="${cls}">${text}</td>`;
+        })
         .join("")}</tr>`;
     })
     .join("")}</tbody></table></div></section>`).join("");
@@ -1566,8 +1578,8 @@ async function exportTargetSheet() {
   }
 }
 
-const RULE_FIELDS = ["week_target", "week_bonus", "week_penalty", "target_every", "bonus_every", "streak_weeks", "streak_bonus", "streak_penalty_weeks", "streak_penalty", "cap_count"];
-const RULE_DEFAULT_ONE = new Set(["target_every", "bonus_every", "cap_count"]);
+const RULE_FIELDS = ["target_minutes", "late_points", "unit_minutes", "week_target", "week_bonus", "week_penalty", "target_every", "bonus_every", "streak_weeks", "streak_bonus", "streak_penalty_weeks", "streak_penalty", "cap_count"];
+const RULE_DEFAULT_ONE = new Set(["target_every", "bonus_every", "cap_count", "unit_minutes"]);
 const RULE_CHECKS = ["count_days_once"];
 const RULE_SELECTS = { cap_period: "", streak_unit: "week", target_unit: "week", target_measure: "count" };
 
@@ -1583,13 +1595,38 @@ function readRuleForm(form) {
   return rule;
 }
 
-const ITEM_KIND_LABEL = { earn: "加积分", deduct: "扣积分", reward: "兑换奖励" };
-
 function updateRuleUI() {
   const panel = document.getElementById("score-rule-fields");
-  const quantity = appState.editorKind === "earn" && panel.elements.target_measure.value === "quantity";
+  const itemType = document.getElementById("editor-type").value;
+  const quantity = appState.editorKind === "earn" && itemType === "check" && panel.elements.target_measure.value === "quantity";
   panel.dataset.measure = quantity ? "quantity" : "count";
-  document.getElementById("points-field-label").textContent = quantity ? "完成分" : "积分";
+  panel.dataset.type = itemType;
+  document.getElementById("points-field-label").textContent = itemType === "duration" ? "单位分值" : quantity ? "完成分" : "积分";
+  refreshRulePreview();
+}
+
+// 摘要按后端的强制口径构造临时项目：非勾选型只按达标次数、扣分没有未达标扣。
+function refreshRulePreview() {
+  const panel = document.getElementById("score-rule-fields");
+  const preview = document.getElementById("rule-preview");
+  if (!preview) return;
+  const kind = appState.editorKind;
+  const itemType = document.getElementById("editor-type").value;
+  const item = {
+    points: Math.abs(Number(document.getElementById("editor-points").value) || 0),
+    item_type: itemType,
+    target_measure: itemType === "check" && kind === "earn" ? panel.elements.target_measure.value : "count",
+  };
+  RULE_FIELDS.forEach((field) => { item[field] = Number(panel.elements[field].value || 0); });
+  RULE_CHECKS.forEach((field) => { item[field] = panel.elements[field].checked ? 1 : 0; });
+  Object.entries(RULE_SELECTS).forEach(([field, fallback]) => { item[field] = panel.elements[field].value || fallback; });
+  if (kind === "deduct") {
+    item.week_penalty = 0;
+    item.streak_penalty = 0;
+    item.streak_penalty_weeks = 0;
+  }
+  const text = ruleSummary(item, kind, true);
+  preview.textContent = text ? `当前规则：${text}` : "当前规则：每次按上方积分计分，无固定周期奖惩。";
 }
 
 // 名称、分值和图标描述的是共享的项目本身，所以只有规则才可能属于某一个孩子。
@@ -1604,6 +1641,7 @@ function applyRuleScope() {
 
 function openEditor(kind, id = null) {
   appState.editorKind = kind;
+  appState.editorOriginalKind = kind;
   appState.editorId = id;
   const base = id ? libraryItems(kind).find((entry) => Number(entry.id) === Number(id)) : null;
   const own = id ? ruleOverrideOf(appState.bindingChildId, kind, id) : null;
@@ -1617,6 +1655,31 @@ function openEditor(kind, id = null) {
   const rulePanel = document.getElementById("score-rule-fields");
   rulePanel.dataset.kind = kind;
   rulePanel.classList.toggle("hidden", kind === "reward");
+  // 有历史引用的项目锁住方向和类型，避免旧记录被新口径重算。
+  const coreLocked = Boolean(id && base?.core_locked);
+  const lockHint = coreLocked ? "项目已有历史记录，方向和类型不可修改" : "";
+  const directionField = document.getElementById("editor-direction-field");
+  const direction = document.getElementById("editor-direction");
+  directionField.classList.toggle("hidden", kind === "reward");
+  direction.value = kind;
+  direction.disabled = coreLocked;
+  direction.title = lockHint;
+  direction.onchange = () => {
+    const next = direction.value;
+    if (appState.selectedIcon === DEFAULT_ITEM_ICONS[appState.editorKind]) appState.selectedIcon = DEFAULT_ITEM_ICONS[next];
+    appState.editorKind = next;
+    rulePanel.dataset.kind = next;
+    document.getElementById("editor-kind").textContent = ITEM_KIND_LABEL[next];
+    updateRuleUI();
+    renderIconPicker();
+  };
+  const typeField = document.getElementById("editor-type-field");
+  const itemType = document.getElementById("editor-type");
+  typeField.classList.toggle("hidden", kind === "reward");
+  itemType.value = item?.item_type || "check";
+  itemType.disabled = coreLocked;
+  itemType.title = lockHint;
+  itemType.onchange = updateRuleUI;
   const scope = rulePanel.elements.rule_scope;
   scope.value = own ? "child" : "all";
   scope.disabled = !id || kind === "reward";
@@ -1661,25 +1724,23 @@ function renderQuestIconPicker() {
   renderIconGroups(container, document.getElementById("quest-icon-search")?.value || "", document.getElementById("quest-icon")?.value || "", "data-task-icon");
 }
 
-function entryContext(kind) {
-  return document.querySelector(`.entry-context[data-entry-kind="${kind}"]`);
+function entryContext() {
+  return document.querySelector(".entry-context");
 }
 
-function entryDate(kind) {
-  return entryContext(kind)?.elements.date.value || localDate();
+function entryDate() {
+  return entryContext()?.elements.date.value || localDate();
 }
 
-function entryBackdated(kind) {
-  return entryDate(kind) !== localDate();
+function entryBackdated() {
+  return entryDate() !== localDate();
 }
 
 function renderEntryContext() {
-  ["earn", "deduct"].forEach((kind) => {
-    const form = entryContext(kind);
-    if (!form) return;
-    if (!form.elements.date.value) form.elements.date.value = localDate();
-    form.elements.date.max = localDate();
-  });
+  const form = entryContext();
+  if (!form) return;
+  if (!form.elements.date.value) form.elements.date.value = localDate();
+  form.elements.date.max = localDate();
 }
 
 function fillAvatarOptions(role, selected = "") {
@@ -1892,12 +1953,12 @@ async function handleOperation(kind, id, source = null) {
   const points = Math.abs(Number(item?.points));
   if (!Number.isInteger(points) || points <= 0) throw new Error("该项目暂不可用");
   // 只有家长的列表才有上方的日期和备注；孩子的申请一律记今天。
-  const context = kind === "exchange" || appState.data?.user?.role === "child" ? null : entryContext(kind);
+  const context = kind === "exchange" || appState.data?.user?.role === "child" ? null : entryContext();
   const row = source?.closest(".list-row") || null;
   // 行里填的原因优先于列表上方的备注，所以每个项目各自的原因不会丢。
   const note = row?.querySelector(".note-input")?.value.trim() || (context ? context.elements.name.value.trim() : "");
   // 列表上方选了过去的日期，这一点击就变成补录：后端按项目自己的规则计分。
-  const backdated = Boolean(context) && entryBackdated(kind);
+  const backdated = Boolean(context) && entryBackdated();
   const payload = backdated
     ? { kind: "manual", item_kind: kind, name: note, item_id: item.id, date: context.elements.date.value }
     : { kind, name: note, points, item_id: item.id };
@@ -1905,6 +1966,11 @@ async function handleOperation(kind, id, source = null) {
     const quantity = Number(row?.querySelector(".qty-input")?.value);
     if (!Number.isInteger(quantity) || quantity <= 0) throw new Error("请输入数量");
     payload.quantity = quantity;
+  }
+  if (isTimedItem(item)) {
+    const minutes = Number(row?.querySelector(".duration-input")?.value);
+    if (!Number.isInteger(minutes) || minutes <= 0) throw new Error("请输入实际用时");
+    payload.duration = minutes;
   }
   if (kind === "exchange") {
     delete payload.item_id;
@@ -1914,13 +1980,19 @@ async function handleOperation(kind, id, source = null) {
   appState.data = result;
   if (context) context.elements.name.value = "";
   render();
-  showToast(result.request_submitted ? "申请已提交，等待审核" : backdated ? "已补录并重算" : kind === "earn" ? "已加积分" : kind === "exchange" ? "兑换已提交，等待审核" : "已扣积分");
+  showToast(result.request_submitted ? "申请已提交，等待审核" : backdated ? "已补录并重算" : kind === "exchange" ? "兑换已提交，等待审核" : "已计分");
 }
 
 async function saveEditor(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  const payload = { name: form.elements.name.value.trim(), points: Number(form.elements.points.value), icon: appState.selectedIcon || form.elements.icon.value };
+  const payload = {
+    name: form.elements.name.value.trim(),
+    points: Number(form.elements.points.value),
+    icon: appState.selectedIcon || form.elements.icon.value,
+    direction: document.getElementById("editor-direction").value,
+    item_type: document.getElementById("editor-type").value,
+  };
   if (!payload.name || !Number.isInteger(payload.points) || payload.points <= 0) { showToast("请填写项目与积分"); return; }
   let rule = null;
   if (appState.editorKind !== "reward") {
@@ -1936,7 +2008,8 @@ async function saveEditor(event) {
         body: JSON.stringify({ kind: appState.editorKind, item_id: Number(appState.editorId), ...rule }),
       });
     } else {
-      const url = appState.editorId ? `/api/items/${appState.editorKind}/${appState.editorId}` : `/api/items/${appState.editorKind}`;
+      const apiKind = appState.editorId ? appState.editorOriginalKind : appState.editorKind;
+      const url = appState.editorId ? `/api/items/${apiKind}/${appState.editorId}` : `/api/items/${apiKind}`;
       await api(url, { method: appState.editorId ? "PUT" : "POST", body: JSON.stringify(payload) });
     }
     closeModal();
@@ -2098,7 +2171,7 @@ async function saveEarnRequest(event) {
   appState.data = result;
   form.reset();
   render();
-  showToast(result.request_submitted ? "申请已提交，等待审核" : "已加积分");
+  showToast(result.request_submitted ? "申请已提交，等待审核" : "已计分");
 }
 
 async function deleteItem(kind, id) {
@@ -2197,7 +2270,6 @@ document.addEventListener("click", async (event) => {
     if (action.dataset.action === "delete") await deleteItem(action.dataset.kind, Number(action.dataset.id));
     if (action.dataset.action === "select-binding-child") { appState.bindingChildId = Number(action.dataset.child); renderManagement(); }
     if (action.dataset.action === "toggle-binding") await toggleBinding(action.dataset);
-    if (action.dataset.action === "copy-rule") await copyRule(action.dataset.kind, action.dataset.id);
     if (action.dataset.action === "reset-rule") await resetRule(action.dataset.kind, action.dataset.id);
     if (action.dataset.action === "edit-account") openEditAccount(Number(action.dataset.id));
     if (action.dataset.action === "delete-account") await deleteAccount(Number(action.dataset.id));
@@ -2330,10 +2402,7 @@ document.getElementById("back-to-login").addEventListener("click", showLogin);
 document.getElementById("account-form").elements.role.addEventListener("change", (event) => fillAvatarOptions(event.target.value));
 document.getElementById("score-rule-fields").elements.target_measure.addEventListener("change", updateRuleUI);
 document.getElementById("score-rule-fields").elements.rule_scope.addEventListener("change", applyRuleScope);
-document.querySelectorAll(".rule-sync-source").forEach((select) => select.addEventListener("change", () => {
-  appState.ruleSource[select.closest(".rule-sync").dataset.ruleKind] = Number(select.value);
-  renderManagement();
-}));
+document.getElementById("score-rule-fields").addEventListener("input", refreshRulePreview);
 document.querySelectorAll(".entry-context input[name='date']").forEach((input) => input.addEventListener("change", () => { renderEntryContext(); renderItemLists(); }));
 document.getElementById("adventure-level-form")?.elements.mode.addEventListener("change", (event) => {
   const level = document.getElementById("adventure-level-form")?.elements.level;
@@ -2356,8 +2425,9 @@ document.getElementById("child-select").addEventListener("change", async (event)
     if (requestId === childSelectRequest) showToast(error.message);
   }
 });
-document.getElementById("prev-month").addEventListener("click", () => { if (appState.historyMonth === 0) { appState.historyMonth = 11; appState.historyYear -= 1; } else appState.historyMonth -= 1; renderHistory(); });
-document.getElementById("next-month").addEventListener("click", () => { if (appState.historyMonth === 11) { appState.historyMonth = 0; appState.historyYear += 1; } else appState.historyMonth += 1; renderHistory(); });
+const reloadMonth = () => loadMonthlyStats().catch((error) => showToast(error.message));
+document.getElementById("prev-month").addEventListener("click", () => { if (appState.historyMonth === 0) { appState.historyMonth = 11; appState.historyYear -= 1; } else appState.historyMonth -= 1; reloadMonth(); });
+document.getElementById("next-month").addEventListener("click", () => { if (appState.historyMonth === 11) { appState.historyMonth = 0; appState.historyYear += 1; } else appState.historyMonth += 1; reloadMonth(); });
 document.getElementById("modal-backdrop").addEventListener("click", (event) => { if (event.target.id === "modal-backdrop") closeModal(); });
 document.getElementById("binding-reset").addEventListener("click", async () => {
   if (!appState.bindingChildId) return;
@@ -2367,29 +2437,10 @@ document.getElementById("binding-reset").addEventListener("click", async () => {
     showToast("已恢复该孩子的全部绑定");
   } catch (error) { showToast(error.message); }
 });
-document.getElementById("pie-tabs").addEventListener("click", (event) => {
-  const tab = event.target.closest("[data-pie-kind]");
-  if (!tab) return;
-  appState.analyticsPieKind = tab.dataset.pieKind;
-  document.querySelectorAll("#pie-tabs [data-pie-kind]").forEach((button) => button.classList.toggle("active", button === tab));
-  renderAnalyticsPie();
-});
 document.getElementById("analytics-range").addEventListener("change", () => { loadAnalytics().catch((error) => showToast(error.message)); });
 document.getElementById("period-unit").addEventListener("change", (event) => {
   appState.analyticsUnit = event.target.value;
-  syncPeriodCountOptions();
   loadAnalytics().catch((error) => showToast(error.message));
-});
-document.getElementById("period-count").addEventListener("change", (event) => {
-  appState.analyticsPeriods = Number(event.target.value);
-  loadAnalytics().catch((error) => showToast(error.message));
-});
-document.getElementById("period-tabs").addEventListener("click", (event) => {
-  const tab = event.target.closest("[data-period-kind]");
-  if (!tab) return;
-  appState.analyticsKind = tab.dataset.periodKind;
-  document.querySelectorAll("#period-tabs [data-period-kind]").forEach((button) => button.classList.toggle("active", button === tab));
-  renderItemPeriods();
 });
 document.getElementById("target-unit").addEventListener("change", renderTargetSheets);
 document.getElementById("target-date").addEventListener("change", renderTargetSheets);

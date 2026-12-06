@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import shutil
 import stat
-import sys
 import tarfile
 import zipfile
 from pathlib import Path

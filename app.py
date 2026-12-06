@@ -52,7 +52,7 @@ def generated_secret_key() -> str:
 # Compose 转发的是 "${SECRET_KEY:-}"，所以未设置时传来的是空串，而不是根本没有这个变量。
 SECRET_KEY = os.getenv("SECRET_KEY") or generated_secret_key()
 PASSWORD_ITERATIONS = 240_000
-APP_VERSION = "0.8.18"
+APP_VERSION = "0.8.31"
 CHILD_AVATARS = {"boy", "girl"}
 ADULT_AVATARS = {"adult-male", "adult-female"}
 
@@ -113,9 +113,27 @@ def valid_project_icon(icon: str | None) -> bool:
         return True
     return icon.startswith("emoji:") and icon[6:] in BUILTIN_ICON_KEYS
 
-ITEM_TABLES = {"earn": "earn_items", "deduct": "deduct_items", "reward": "rewards"}
+# 方向是项目自身的一列，不再是两张表；item_kind 在账目表里保留原值，历史语义不变。
+SCORING_TABLE = "score_items"
+LEGACY_SCORING_TABLES = ("earn_items", "deduct_items")
+ITEM_TABLES = {"earn": SCORING_TABLE, "deduct": SCORING_TABLE, "reward": "rewards"}
 ITEM_KINDS = ("earn", "deduct")
-SCORING_TABLES = tuple(f"{kind}_items" for kind in ITEM_KINDS)
+ITEM_TYPES = ("check", "deadline", "duration")
+DEFAULT_UNIT_MINUTES = 30
+SCORING_TABLES = (SCORING_TABLE,)
+SCORING_COLUMNS = (
+    "name", "points", "icon", "sort_order", "item_type", "target_minutes", "late_points",
+    "unit_minutes", "week_target", "week_bonus", "week_penalty",
+    "target_measure", "target_unit", "target_every", "bonus_every", "streak_weeks",
+    "streak_bonus", "streak_unit", "streak_penalty_weeks", "streak_penalty",
+    "cap_period", "cap_count", "count_days_once", "rule_set_at",
+)
+# 扣分表没有的 earn-only 列迁入时补默认值，否则统一表拿不到完整的规则形状。
+DEDUCT_MIGRATION_DEFAULTS = {
+    "item_type": "check", "target_minutes": 0, "late_points": 0, "unit_minutes": DEFAULT_UNIT_MINUTES,
+    "week_penalty": 0, "target_measure": "count", "cap_period": "",
+    "cap_count": 1, "streak_penalty_weeks": 0, "streak_penalty": 0,
+}
 CAP_PERIOD_LABELS = {
     "day": "每天",
     "week": "每周",
@@ -163,10 +181,10 @@ TARGET_MEASURES = ("count", "quantity")
 # 比一个单位更长的窗口都从这个固定的周一起算，于是所有账号的窗口边界一致。
 WINDOW_EPOCH = date(2000, 1, 3)
 MONTH_EPOCH_INDEX = WINDOW_EPOCH.year * 12
-# 数量录入在窗口结算前不带分值，所以统计时按 quantity 计入。
+# 数量录入在窗口结算前不带分值，所以统计时按 quantity 计入；超时/未达目标时长 on_time=0 算一次未达标完成，不进达标量。
 # 带项目的补录是家长代填的过去日期记录，和孩子自己的提交一样计入。
 EARN_COMPLETION_FILTER = (
-    "item_kind = 'earn' AND item_id IS NOT NULL AND (amount > 0 OR quantity > 0) AND COALESCE(source, 'earn') IN ('earn', 'manual')"
+    "item_kind = 'earn' AND item_id IS NOT NULL AND (amount > 0 OR quantity > 0 OR on_time = 0) AND COALESCE(source, 'earn') IN ('earn', 'manual')"
 )
 DEDUCT_COMPLETION_FILTER = (
     "item_kind = 'deduct' AND item_id IS NOT NULL AND amount < 0 AND COALESCE(source, 'deduct') IN ('deduct', 'manual')"
@@ -175,6 +193,7 @@ DEDUCT_COMPLETION_FILTER = (
 COMPLETION_FILTERS = {"earn": EARN_COMPLETION_FILTER, "deduct": DEDUCT_COMPLETION_FILTER}
 # 结算链重新锚定时要读的规则列，以及单个孩子的快照能够整体替换的全部列。
 RULE_ANCHOR_FIELDS = (
+    "target_minutes",
     "week_target",
     "week_bonus",
     "week_penalty",
@@ -188,7 +207,7 @@ RULE_ANCHOR_FIELDS = (
     "streak_penalty_weeks",
     "streak_penalty",
 )
-RULE_OVERRIDE_FIELDS = (*RULE_ANCHOR_FIELDS, "cap_period", "cap_count", "count_days_once", "rule_set_at")
+RULE_OVERRIDE_FIELDS = (*RULE_ANCHOR_FIELDS, "late_points", "unit_minutes", "cap_period", "cap_count", "count_days_once", "rule_set_at")
 TARGET_BONUS_SOURCES = {"earn": "weekly_bonus", "deduct": "over_cap_penalty"}
 # 每一族结算会写入的 source：重算只清自己那几行，不误伤别的——加分连续链就挂在目标窗口上。
 TARGET_WINDOW_SOURCES = {
@@ -412,11 +431,17 @@ def migrate_point_requests(conn: sqlite3.Connection) -> None:
 
 def migrate_items_to_library(conn: sqlite3.Connection) -> None:
     """把 0.8.0 之前每个孩子在项目库里各自的副本，合并成一份系统库。"""
-    if not table_has_column(conn, "earn_items", "account_id"):
+    # 这两张表合并后会消失，所以旧库迁移必须按旧表名走，不能跟着 ITEM_TABLES。
+    legacy = [
+        (kind, table)
+        for kind, table in (("earn", "earn_items"), ("deduct", "deduct_items"), ("reward", "rewards"))
+        if table_has_column(conn, table, "account_id")
+    ]
+    if not legacy:
         return
     children = {int(row["id"]) for row in conn.execute("SELECT id FROM accounts WHERE role = 'child'").fetchall()}
     now = now_iso()
-    for kind, table in ITEM_TABLES.items():
+    for kind, table in legacy:
         owned: dict[int, set[int]] = {child_id: set() for child_id in children}
         default_icon = ITEM_DEFAULT_ICONS[kind]
         legacy_rows = conn.execute(
@@ -465,7 +490,20 @@ def migrate_items_to_library(conn: sqlite3.Connection) -> None:
             f"SELECT id, title, amount, item_kind, item_id, source FROM {table} WHERE item_kind IS NULL OR source IS NULL"
         ).fetchall()
         for row in rows:
-            tag = match_record_item(conn, row["title"], int(row["amount"]))
+            # 这一步跑在两表合并之前，只能按旧表名认项目；统一表此时还是空的。
+            amount = int(row["amount"])
+            tag = None
+            for kind, old_table in (("earn", "earn_items"), ("deduct", "deduct_items"), ("reward", "rewards")):
+                if (amount > 0 and kind != "earn") or (amount < 0 and kind == "earn"):
+                    continue
+                if not table_has_column(conn, old_table, "name"):
+                    continue
+                found = conn.execute(
+                    f"SELECT id FROM {old_table} WHERE name = ? LIMIT 1", (row["title"],)
+                ).fetchone()
+                if found is not None:
+                    tag = (kind, int(found["id"]))
+                    break
             item_kind = row["item_kind"] or (tag[0] if tag else None)
             item_id = row["item_id"] or (tag[1] if tag else None)
             source = row["source"] or infer_record_source(row["title"], item_kind)
@@ -473,6 +511,53 @@ def migrate_items_to_library(conn: sqlite3.Connection) -> None:
                 f"UPDATE {table} SET item_kind = ?, item_id = ?, source = ? WHERE id = ?",
                 (item_kind, item_id, source, row["id"]),
             )
+
+
+def migrate_scoring_items(conn: sqlite3.Connection) -> None:
+    """两张计分表并成一张：方向变成列，扣分项 id 让开加分项，账目外键跟着改。"""
+    old_tables = [table for table in LEGACY_SCORING_TABLES if table_has_column(conn, table, "name")]
+    if not old_tables:
+        return
+    # 已有统一表时只清理残留旧表：账目 id 在首次迁移时已经改写过。
+    if conn.execute(f"SELECT COUNT(*) FROM {SCORING_TABLE}").fetchone()[0]:
+        for table in old_tables:
+            conn.execute(f"DROP TABLE {table}")
+        return
+    offset = 0
+    if "earn_items" in old_tables:
+        offset = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM earn_items").fetchone()[0])
+    moved_deduct_ids: list[tuple[int, int]] = []
+    for kind, table in (("earn", "earn_items"), ("deduct", "deduct_items")):
+        if table not in old_tables:
+            continue
+        # 0.8.0 之前的项目库没有 sort_order，合并迁移比补列更早跑，所以按实际列排序。
+        order = "sort_order, id" if table_has_column(conn, table, "sort_order") else "id"
+        for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall():
+            old_id = int(row["id"])
+            new_id = old_id + offset if kind == "deduct" else old_id
+            values = {column: row[column] for column in SCORING_COLUMNS if column in row.keys()}
+            values.update({column: default for column, default in DEDUCT_MIGRATION_DEFAULTS.items() if column not in values})
+            if not valid_project_icon(values.get("icon")):
+                values["icon"] = ITEM_DEFAULT_ICONS[kind]
+            values["id"] = new_id
+            values["direction"] = kind
+            columns = list(values)
+            conn.execute(
+                f"INSERT INTO {SCORING_TABLE}({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [values[column] for column in columns],
+            )
+            if kind == "deduct" and new_id != old_id:
+                moved_deduct_ids.append((old_id, new_id))
+    for table in ("weekly_settlements", "item_bindings", "item_rule_overrides", "records", "point_requests"):
+        if not table_has_column(conn, table, "item_id") or not table_has_column(conn, table, "item_kind"):
+            continue
+        for old_id, new_id in moved_deduct_ids:
+            conn.execute(
+                f"UPDATE {table} SET item_id = ? WHERE item_kind = 'deduct' AND item_id = ?",
+                (new_id, old_id),
+            )
+    for table in old_tables:
+        conn.execute(f"DROP TABLE {table}")
 
 
 def remove_legacy_default_child(conn: sqlite3.Connection) -> None:
@@ -496,7 +581,7 @@ def remove_legacy_default_child(conn: sqlite3.Connection) -> None:
     if activity:
         return
     for table in ("earn_items", "deduct_items", "rewards", "records", "point_requests"):
-        if table in ITEM_TABLES.values() and not table_has_column(conn, table, "account_id"):
+        if not table_has_column(conn, table, "account_id"):
             continue
         conn.execute(f"DELETE FROM {table} WHERE account_id = ?", (child_id,))
     conn.execute("DELETE FROM item_bindings WHERE account_id = ?", (child_id,))
@@ -517,12 +602,17 @@ def init_db() -> None:
                 active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS earn_items (
+            CREATE TABLE IF NOT EXISTS score_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL CHECK (direction IN ('earn', 'deduct')),
                 name TEXT NOT NULL,
                 points INTEGER NOT NULL CHECK (points > 0),
                 icon TEXT NOT NULL DEFAULT 'points.svg',
                 sort_order INTEGER NOT NULL DEFAULT 0,
+                item_type TEXT NOT NULL DEFAULT 'check' CHECK (item_type IN ('check', 'deadline', 'duration')),
+                target_minutes INTEGER NOT NULL DEFAULT 0,
+                late_points INTEGER NOT NULL DEFAULT 0,
+                unit_minutes INTEGER NOT NULL DEFAULT 30,
                 week_target INTEGER NOT NULL DEFAULT 0,
                 week_bonus INTEGER NOT NULL DEFAULT 0,
                 week_penalty INTEGER NOT NULL DEFAULT 0,
@@ -538,23 +628,6 @@ def init_db() -> None:
                 cap_period TEXT NOT NULL DEFAULT '',
                 cap_count INTEGER NOT NULL DEFAULT 1,
                 count_days_once INTEGER NOT NULL DEFAULT 0,
-                rule_set_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS deduct_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                points INTEGER NOT NULL CHECK (points > 0),
-                icon TEXT NOT NULL DEFAULT 'warning.svg',
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                week_target INTEGER NOT NULL DEFAULT 0,
-                week_bonus INTEGER NOT NULL DEFAULT 0,
-                target_unit TEXT NOT NULL DEFAULT 'week',
-                target_every INTEGER NOT NULL DEFAULT 1,
-                bonus_every INTEGER NOT NULL DEFAULT 1,
-                count_days_once INTEGER NOT NULL DEFAULT 0,
-                streak_weeks INTEGER NOT NULL DEFAULT 0,
-                streak_bonus INTEGER NOT NULL DEFAULT 0,
-                streak_unit TEXT NOT NULL DEFAULT 'week',
                 rule_set_at TEXT
             );
             CREATE TABLE IF NOT EXISTS rewards (
@@ -584,7 +657,9 @@ def init_db() -> None:
                 type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
                 date TEXT NOT NULL,
                 time TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                duration INTEGER NOT NULL DEFAULT 0,
+                on_time INTEGER
             );
             CREATE TABLE IF NOT EXISTS point_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -600,7 +675,9 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 reviewed_at TEXT,
                 reviewer_id INTEGER,
-                reject_reason TEXT
+                reject_reason TEXT,
+                duration INTEGER NOT NULL DEFAULT 0,
+                on_time INTEGER
             );
             CREATE TABLE IF NOT EXISTS account_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -633,9 +710,12 @@ def init_db() -> None:
                 item_kind TEXT NOT NULL CHECK (item_kind IN ('earn', 'deduct')),
                 item_id INTEGER NOT NULL,
                 account_id INTEGER NOT NULL,
+                target_minutes INTEGER NOT NULL DEFAULT 0,
                 week_target INTEGER NOT NULL DEFAULT 0,
                 week_bonus INTEGER NOT NULL DEFAULT 0,
                 week_penalty INTEGER NOT NULL DEFAULT 0,
+                late_points INTEGER NOT NULL DEFAULT 0,
+                unit_minutes INTEGER NOT NULL DEFAULT 30,
                 target_measure TEXT NOT NULL DEFAULT 'count',
                 target_unit TEXT NOT NULL DEFAULT 'week',
                 target_every INTEGER NOT NULL DEFAULT 1,
@@ -725,17 +805,14 @@ def init_db() -> None:
             ):
                 if not table_has_column(conn, table, column):
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {clause}")
-        for table, default_icon in ITEM_DEFAULT_ICONS.items():
-            if not table_has_column(conn, ITEM_TABLES[table], "icon"):
-                conn.execute(
-                    f"ALTER TABLE {ITEM_TABLES[table]} ADD COLUMN icon TEXT NOT NULL DEFAULT '{default_icon}'"
-                )
-            for row in conn.execute(f"SELECT id, icon FROM {ITEM_TABLES[table]}").fetchall():
+        for table, default_icon in (("earn_items", "points.svg"), ("deduct_items", "warning.svg"), ("rewards", "gift.svg")):
+            if not table_has_column(conn, table, "name"):
+                continue
+            if not table_has_column(conn, table, "icon"):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN icon TEXT NOT NULL DEFAULT '{default_icon}'")
+            for row in conn.execute(f"SELECT id, icon FROM {table}").fetchall():
                 if not valid_project_icon(row["icon"]):
-                    conn.execute(
-                        f"UPDATE {ITEM_TABLES[table]} SET icon = ? WHERE id = ?",
-                        (default_icon, row["id"]),
-                    )
+                    conn.execute(f"UPDATE {table} SET icon = ? WHERE id = ?", (default_icon, row["id"]))
         conn.execute(
             "INSERT OR IGNORE INTO app_settings(key, value, updated_at) VALUES (?, ?, ?)",
             ("points_per_yuan", str(DEFAULT_SETTINGS["points_per_yuan"]), now_iso()),
@@ -765,30 +842,37 @@ def init_db() -> None:
         conn.execute("UPDATE accounts SET avatar = 'adult-male' WHERE username = 'admin' AND avatar = 'boy'")
         remove_legacy_default_child(conn)
         migrate_items_to_library(conn)
+        migrate_scoring_items(conn)
         ensure_item_schema(conn)
         ensure_settlement_uniqueness(conn)
 
 
 def ensure_item_schema(conn: sqlite3.Connection) -> None:
     """在旧库重建之后运行——那一步重建的项目表没有这些列。"""
-    all_tables = tuple(ITEM_TABLES.values())
+    all_tables = tuple(dict.fromkeys(ITEM_TABLES.values()))
     for column, clause, tables in (
         ("sort_order", "INTEGER NOT NULL DEFAULT 0", all_tables),
+        ("item_type", "TEXT NOT NULL DEFAULT 'check'", SCORING_TABLES),
+        ("target_minutes", "INTEGER NOT NULL DEFAULT 0", (*SCORING_TABLES, "item_rule_overrides")),
+        ("late_points", "INTEGER NOT NULL DEFAULT 0", (*SCORING_TABLES, "item_rule_overrides")),
+        ("unit_minutes", f"INTEGER NOT NULL DEFAULT {DEFAULT_UNIT_MINUTES}", (*SCORING_TABLES, "item_rule_overrides")),
+        ("duration", "INTEGER NOT NULL DEFAULT 0", ("records", "point_requests")),
+        ("on_time", "INTEGER", ("records", "point_requests")),
         ("week_target", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
         ("week_bonus", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
-        ("week_penalty", "INTEGER NOT NULL DEFAULT 0", ("earn_items",)),
-        ("target_measure", "TEXT NOT NULL DEFAULT 'count'", ("earn_items",)),
+        ("week_penalty", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
+        ("target_measure", "TEXT NOT NULL DEFAULT 'count'", SCORING_TABLES),
         ("target_unit", "TEXT NOT NULL DEFAULT 'week'", SCORING_TABLES),
         ("target_every", "INTEGER NOT NULL DEFAULT 1", SCORING_TABLES),
         ("bonus_every", "INTEGER NOT NULL DEFAULT 1", SCORING_TABLES),
-        ("cap_period", "TEXT NOT NULL DEFAULT ''", ("earn_items",)),
-        ("cap_count", "INTEGER NOT NULL DEFAULT 1", ("earn_items",)),
+        ("cap_period", "TEXT NOT NULL DEFAULT ''", SCORING_TABLES),
+        ("cap_count", "INTEGER NOT NULL DEFAULT 1", SCORING_TABLES),
         ("count_days_once", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
         ("streak_weeks", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
         ("streak_bonus", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
         ("streak_unit", "TEXT NOT NULL DEFAULT 'week'", SCORING_TABLES),
-        ("streak_penalty_weeks", "INTEGER NOT NULL DEFAULT 0", ("earn_items",)),
-        ("streak_penalty", "INTEGER NOT NULL DEFAULT 0", ("earn_items",)),
+        ("streak_penalty_weeks", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
+        ("streak_penalty", "INTEGER NOT NULL DEFAULT 0", SCORING_TABLES),
         ("rule_set_at", "TEXT", SCORING_TABLES),
     ):
         for table in tables:
@@ -802,14 +886,14 @@ def ensure_item_schema(conn: sqlite3.Connection) -> None:
     # 把 streak_bonus 写成负数，曾经是罚「连续未达标」的唯一办法。
     conn.execute(
         """
-        UPDATE earn_items
+        UPDATE score_items
         SET streak_penalty_weeks = streak_weeks, streak_penalty = -streak_bonus, streak_bonus = 0
-        WHERE streak_bonus < 0
+        WHERE direction = 'earn' AND streak_bonus < 0
         """
     )
     ensure_settlement_kind(conn)
-    if table_has_column(conn, "earn_items", "once_per_day"):
-        conn.execute("ALTER TABLE earn_items DROP COLUMN once_per_day")
+    if table_has_column(conn, SCORING_TABLE, "once_per_day"):
+        conn.execute(f"ALTER TABLE {SCORING_TABLE} DROP COLUMN once_per_day")
     if table_has_column(conn, "weekly_settlements", "streak"):
         conn.execute("ALTER TABLE weekly_settlements DROP COLUMN streak")
 
@@ -960,7 +1044,17 @@ def streak_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-def target_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
+def time_rule_payload(payload: dict[str, Any], item_type: str) -> dict[str, Any]:
+    """时限/时长共用目标时长；时限按用时是否达标判定，时长按单位时长换算分值。"""
+    if item_type == "check":
+        return {"target_minutes": 0, "late_points": 0, "unit_minutes": DEFAULT_UNIT_MINUTES}
+    minutes = positive_int(payload.get("target_minutes"), "目标时长")
+    unit_minutes = positive_int(payload.get("unit_minutes") or DEFAULT_UNIT_MINUTES, "单位时长")
+    late_points = non_negative_int(payload.get("late_points"), "超时扣分") if item_type == "deadline" else 0
+    return {"target_minutes": minutes, "late_points": late_points, "unit_minutes": unit_minutes}
+
+
+def target_rule_payload(payload: dict[str, Any], kind: str, item_type: str = "check") -> dict[str, Any]:
     """目标窗口的各列；那些以「周」命名的计数器，装的是项目自选的窗口长度和口径。"""
     unit = str(payload.get("target_unit") or "week").strip().lower()
     if unit not in RULE_UNITS:
@@ -975,7 +1069,8 @@ def target_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     if kind == "deduct":
         # 扣分目标是「计数的提交不能超」的上限：不看数量口径，也不给未达标发奖励。
         return rule
-    measure = str(payload.get("target_measure") or "count").strip().lower()
+    # 时限/时长自己的计量已经在用时里，窗口只数是否达标这一次。
+    measure = str(payload.get("target_measure") or "count").strip().lower() if item_type == "check" else "count"
     if measure not in TARGET_MEASURES:
         raise ValueError("目标口径只能选次数或数量")
     # 数量口径的提交本身不积分；没有目标就没有可结算的依据。
@@ -986,13 +1081,21 @@ def target_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     return rule
 
 
-def item_rule_payload(kind: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-    """一种项目类型的规则列；兑换品没有计分规则。"""
+def item_rule_type(payload: dict[str, Any]) -> str:
+    item_type = str(payload.get("item_type") or "check").strip().lower()
+    if item_type not in ITEM_TYPES:
+        raise ValueError("项目类型只能选勾选、时限或时长")
+    return item_type
+
+
+def item_rule_payload(kind: str, payload: dict[str, Any], item_type: str) -> dict[str, Any] | None:
+    """一种项目类型的规则列；类型必须来自项目本身，不能让覆盖载荷把它改成勾选型。"""
     if kind == "reward":
         return None
-    target = target_rule_payload(payload, kind)
+    target = target_rule_payload(payload, kind, item_type)
     result = {
         **target,
+        **time_rule_payload(payload, item_type),
         **streak_rule_payload(payload, kind),
         # 数量在窗口里是累加的，所以「一天只算一次」这种只数次数的口径用不上。
         "count_days_once": 0 if target.get("target_measure") == "quantity" else rule_flag(payload.get("count_days_once")),
@@ -1007,7 +1110,7 @@ def item_rule_payload(kind: str, payload: dict[str, Any]) -> dict[str, Any] | No
 
 
 def rule_is_active(rule: dict[str, Any]) -> bool:
-    fields = ("week_target", "streak_weeks", "streak_bonus", "streak_penalty_weeks", "streak_penalty")
+    fields = ("target_minutes", "week_target", "streak_weeks", "streak_bonus", "streak_penalty_weeks", "streak_penalty")
     return any(rule.get(field) for field in fields)
 
 
@@ -1167,12 +1270,24 @@ require_user = require_role()
 require_admin = require_role("admin")
 
 
+def item_rows_of(
+    conn: sqlite3.Connection, kind: str, order: str = "id", columns: str = "*"
+) -> list[sqlite3.Row]:
+    """按方向读项目；兑换奖励仍在自己的表里，计分两类共用一张表。"""
+    if kind == "reward":
+        return conn.execute(f"SELECT {columns} FROM rewards ORDER BY {order}").fetchall()
+    return conn.execute(
+        f"SELECT {columns} FROM {SCORING_TABLE} WHERE direction = ? ORDER BY {order}", (kind,)
+    ).fetchall()
+
+
 def row_item(row: sqlite3.Row, kind: str) -> dict[str, Any]:
     points = int(row["points"])
     if kind == "deduct":
         points = -points
     item = {
         "id": row["id"],
+        "direction": kind,
         "name": row["name"],
         "points": points,
         "icon": row["icon"] or ITEM_DEFAULT_ICONS[kind],
@@ -1181,6 +1296,10 @@ def row_item(row: sqlite3.Row, kind: str) -> dict[str, Any]:
         return item
     item.update(
         {
+            "item_type": row["item_type"] if "item_type" in row.keys() else "check",
+            "target_minutes": int(row["target_minutes"] or 0) if "target_minutes" in row.keys() else 0,
+            "late_points": int(row["late_points"] or 0) if "late_points" in row.keys() else 0,
+            "unit_minutes": int(row["unit_minutes"] or DEFAULT_UNIT_MINUTES) if "unit_minutes" in row.keys() else DEFAULT_UNIT_MINUTES,
             "streak_weeks": int(row["streak_weeks"] or 0),
             "streak_bonus": int(row["streak_bonus"] or 0),
             "streak_unit": row["streak_unit"] or "week",
@@ -1272,13 +1391,26 @@ def excluded_item_ids(conn: sqlite3.Connection, kind: str, account_id: int) -> s
 
 
 def item_rows(conn: sqlite3.Connection, kind: str, account_id: int | None = None) -> list[dict[str, Any]]:
-    rows = conn.execute(f"SELECT * FROM {ITEM_TABLES[kind]} ORDER BY sort_order, id").fetchall()
+    rows = item_rows_of(conn, kind, "sort_order, id")
     overrides = rule_overrides(conn, account_id) if account_id is not None else None
     items = [effective_item(conn, kind, row, account_id, overrides) for row in rows]
     if account_id is None:
         return items
     excluded = excluded_item_ids(conn, kind, account_id)
     return [item for item in items if item["id"] not in excluded]
+
+
+def library_payload(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
+    """管理端项目库：带上方向/类型是否已被历史引用锁住。"""
+    locked = core_locked_item_ids(conn)
+    result: dict[str, list[dict[str, Any]]] = {}
+    for kind in ITEM_TABLES:
+        items = item_rows(conn, kind)
+        if kind in ITEM_KINDS:
+            for item in items:
+                item["core_locked"] = (kind, int(item["id"])) in locked
+        result[kind] = items
+    return result
 
 
 def scored_items(
@@ -1289,7 +1421,7 @@ def scored_items(
     这里不筛绑定：结算遍历自己会跳过未绑定的项目，
     这样才能找到并重算某个项目解绑之前占过的窗口。
     """
-    rows = conn.execute(f"SELECT * FROM {ITEM_TABLES[kind]} ORDER BY id").fetchall()
+    rows = item_rows_of(conn, kind)
     overrides = rule_overrides(conn, account_id) if account_id is not None else None
     return [effective_item(conn, kind, row, account_id, overrides) for row in rows]
 
@@ -1375,7 +1507,7 @@ def save_item_rule(
 def reorder_items(conn: sqlite3.Connection, kind: str, ids: list[int]) -> None:
     """保存拖拽后的顺序；请求里没列出的 id 保持相对顺序排在最后。"""
     table = ITEM_TABLES[kind]
-    existing = [int(row["id"]) for row in conn.execute(f"SELECT id FROM {table} ORDER BY sort_order, id").fetchall()]
+    existing = [int(row["id"]) for row in item_rows_of(conn, kind, "sort_order, id", "id")]
     known = set(existing)
     ordered = [item_id for item_id in ids if item_id in known]
     ordered += [item_id for item_id in existing if item_id not in ordered]
@@ -1384,8 +1516,22 @@ def reorder_items(conn: sqlite3.Connection, kind: str, ids: list[int]) -> None:
 
 
 def item_row(conn: sqlite3.Connection, kind: str, item_id: int) -> sqlite3.Row | None:
-    """按 id 取一条项目行；表名跟着 kind 走，所以这条查询只有这一份。"""
-    return conn.execute(f"SELECT * FROM {ITEM_TABLES[kind]} WHERE id = ?", (item_id,)).fetchone()
+    """id 在统一表里全局唯一，方向只用来排除跨类误取。"""
+    if kind == "reward":
+        return conn.execute("SELECT * FROM rewards WHERE id = ?", (item_id,)).fetchone()
+    return conn.execute(
+        f"SELECT * FROM {SCORING_TABLE} WHERE direction = ? AND id = ?", (kind, item_id)
+    ).fetchone()
+
+
+def core_locked_item_ids(conn: sqlite3.Connection) -> set[tuple[str, int]]:
+    """有历史引用的项目锁住方向和类型，避免旧记录被按新口径重新解释。"""
+    sources = ("records", "point_requests", "weekly_settlements", "item_rule_overrides", "item_bindings")
+    parts = " UNION ".join(
+        f"SELECT item_kind, item_id FROM {table} WHERE item_kind IN ('earn', 'deduct')" for table in sources
+    )
+    rows = conn.execute(parts).fetchall()
+    return {(str(row["item_kind"]), int(row["item_id"])) for row in rows}
 
 
 def load_bound_item(
@@ -1508,16 +1654,19 @@ def settlement_periods(unit: str, today: str, settled: set[str]) -> list[dict[st
 def completion_counts(
     conn: sqlite3.Connection, account_id: int, kind: str, since_date: str | None = None
 ) -> dict[int, dict[str, list[int]]]:
-    """按项目和日期给出 [发放次数, 数量合计]。结算记录一律不计入。"""
+    """按项目和日期给出 [发放次数, 数量合计, 达标次数]。结算记录一律不计入。"""
     clause = "account_id = ? AND " + COMPLETION_FILTERS[kind] + (" AND date >= ?" if since_date else "")
     args: list[Any] = [account_id, since_date] if since_date else [account_id]
-    rows = conn.execute(f"SELECT item_id, date, quantity FROM records WHERE {clause}", args).fetchall()
+    rows = conn.execute(
+        f"SELECT item_id, date, quantity, on_time FROM records WHERE {clause}", args
+    ).fetchall()
     counts: dict[int, dict[str, list[int]]] = {}
     for row in rows:
         per_date = counts.setdefault(int(row["item_id"]), {})
-        tally = per_date.setdefault(row["date"], [0, 0])
+        tally = per_date.setdefault(row["date"], [0, 0, 0])
         tally[0] += 1
         tally[1] += int(row["quantity"] or 0)
+        tally[2] += 1 if row["on_time"] else 0
     return counts
 
 
@@ -1531,19 +1680,29 @@ def item_target(item: sqlite3.Row | dict[str, Any]) -> tuple[str, int]:
     return unit, max(int(item["target_every"] or 1), 1)
 
 
+def item_type_of(item: sqlite3.Row | dict[str, Any]) -> str:
+    """迁移前的库可能没有 type 列，读取时按勾选型兜底。"""
+    if isinstance(item, dict):
+        return str(item.get("item_type") or "check")
+    return str(item["item_type"]) if "item_type" in item.keys() else "check"
+
+
+def is_quantity(item: sqlite3.Row | dict[str, Any]) -> bool:
+    return item_type_of(item) == "check" and str(item["target_measure"] or "count") == "quantity"
+
+
 def completion_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]]) -> int:
-    """按项目自己的口径统计窗口：数量合计、不同天数，还是发放次数。"""
+    """按项目自己的口径统计窗口：数量合计、不同天数、达标次数，还是发放次数。"""
     if not per_date:
         return 0
     if is_quantity(item):
         return sum(tally[1] for tally in per_date.values())
+    # 时限和时长只把达标的那几次计入窗口；超时/未达目标时长算一次未达标完成，不进达标量。
+    if item_type_of(item) in ("deadline", "duration"):
+        return sum(tally[2] for tally in per_date.values())
     if int(item["count_days_once"] or 0):
         return len(per_date)
     return sum(tally[0] for tally in per_date.values())
-
-
-def is_quantity(item: sqlite3.Row | dict[str, Any]) -> bool:
-    return str(item["target_measure"] or "count") == "quantity"
 
 
 def window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]], start: str) -> int:
@@ -1554,7 +1713,7 @@ def window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[in
 def deduct_completion_dates(conn: sqlite3.Connection, account_id: int, since_date: str) -> dict[int, set[str]]:
     """每个孩子给每个扣分项目打分的日期，所以连续链只需要知道每一期有没有出现。"""
     rows = conn.execute(
-        f"SELECT item_id, date FROM records WHERE account_id = ? AND {DEDUCT_COMPLETION_FILTER} AND date >= ?",
+        f"SELECT item_id, date FROM records WHERE account_id = ? AND {DEDUCT_COMPLETION_FILTER} AND (on_time IS NULL OR on_time = 1) AND date >= ?",
         (account_id, since_date),
     ).fetchall()
     dates: dict[int, set[str]] = {}
@@ -1588,7 +1747,9 @@ def ensure_submit_cap(
     """对设了上限的项目限制每个窗口的提交次数；待审请求已经占掉一个名额。"""
     if item_id is None:
         return
-    row = conn.execute("SELECT * FROM earn_items WHERE id = ?", (item_id,)).fetchone()
+    row = conn.execute(
+        f"SELECT * FROM {SCORING_TABLE} WHERE direction = 'earn' AND id = ?", (item_id,)
+    ).fetchone()
     item = effective_item(conn, "earn", row, account_id) if row is not None else None
     period = (item["cap_period"] or "") if item is not None else ""
     if period not in CAP_PERIOD_LABELS:
@@ -1632,7 +1793,7 @@ def attach_target_stats(
         per_date = counts.get(item["id"], {})
         start, until = windows[item["id"]]
         measure = 1 if is_quantity(item) else 0
-        # 角标统计的是列表上方选定的日期，而补录可以指定任意过去某天，所以每天都留一份计数。
+        # 角标是当日录入次数，周进度才是达标次数，两者口径不同；补录可指定过去某天，所以逐日都留。
         item["day_counts"] = {day: tally[measure] for day, tally in per_date.items()}
         item["week_count"] = completion_count(item, dates_within(per_date, start, until))
 
@@ -2020,10 +2181,10 @@ def settle_target_rules(
                 if start >= write_from:
                     settle_target_window(conn, account_id, kind, item, per_date, start, timestamp)
             if origin:
-                # 连续链从规则起点数（相位才对），但写入仍从回看地板起：不补发远古的奖。
+                # 相位从规则起点数，写入却不早于首条记录：首条之前的空窗没有记录，不能算未达标。
                 streak_windows = list(period_range(unit, origin, current, every))
                 settle_earn_streak(
-                    conn, account_id, item, per_date, streak_windows, timestamp, max(write_from, floor)
+                    conn, account_id, item, per_date, streak_windows, timestamp, max(write_from, floor, first)
                 )
 
 
@@ -2134,16 +2295,6 @@ def infer_record_source(title: str, item_kind: str | None) -> str:
     return "manual"
 
 
-def match_record_item(conn: sqlite3.Connection, title: str, amount: int) -> tuple[str, int] | None:
-    for kind in ("earn",) if amount > 0 else ("deduct", "reward"):
-        row = conn.execute(
-            f"SELECT id FROM {ITEM_TABLES[kind]} WHERE name = ? LIMIT 1", (title,)
-        ).fetchone()
-        if row is not None:
-            return kind, int(row["id"])
-    return None
-
-
 def record_label(row: sqlite3.Row, item_names: dict[tuple[str, int], str]) -> str:
     key = (row["item_kind"], int(row["item_id"])) if row["item_kind"] and row["item_id"] else None
     return item_names.get(key, row["title"])
@@ -2151,16 +2302,19 @@ def record_label(row: sqlite3.Row, item_names: dict[tuple[str, int], str]) -> st
 
 def item_name_map(conn: sqlite3.Connection) -> dict[tuple[str, int], str]:
     mapping: dict[tuple[str, int], str] = {}
-    for kind, table in ITEM_TABLES.items():
-        for row in conn.execute(f"SELECT id, name FROM {table}").fetchall():
+    for kind in ITEM_TABLES:
+        for row in item_rows_of(conn, kind, columns="id, name"):
             mapping[(kind, int(row["id"]))] = row["name"]
     return mapping
 
 
-def has_duplicate_item_name(conn: sqlite3.Connection, table: str, name: str, item_id: int | None = None) -> bool:
+def has_duplicate_item_name(conn: sqlite3.Connection, kind: str, name: str, item_id: int | None = None) -> bool:
     """同名项目会把同一个习惯的历史拆到两行上，所以落笔时就拦住。"""
-    sql = f"SELECT 1 FROM {table} WHERE name = ? COLLATE NOCASE"
+    sql = f"SELECT 1 FROM {ITEM_TABLES[kind]} WHERE name = ? COLLATE NOCASE"
     params: list[Any] = [name]
+    if kind in ITEM_KINDS:
+        sql += " AND direction = ?"
+        params.append(kind)
     if item_id is not None:
         sql += " AND id <> ?"
         params.append(item_id)
@@ -2278,6 +2432,7 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
         "children": children,
         "items": {"earn": [], "deduct": []},
         "other": other,
+        "misses": [],
     }
     if not account_ids:
         return result
@@ -2291,7 +2446,8 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
         items_of[kind] = [
             dict(row)
             for row in conn.execute(
-                f"SELECT id, name, {measure}, count_days_once FROM {ITEM_TABLES[kind]}"
+                f"SELECT id, name, item_type, {measure}, count_days_once FROM {SCORING_TABLE} WHERE direction = ?",
+                (kind,),
             ).fetchall()
         ]
     library: dict[tuple[int, str], dict[int, dict[str, Any]]] = {}
@@ -2318,49 +2474,65 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
                 "account_id": account_id,
                 "item_id": item_id,
                 "name": item["name"] if item else str(row["title"]),
+                "item_type": item_type_of(item) if item else "check",
                 "measure": "quantity" if item and str(item["target_measure"] or "count") == "quantity" else "count",
                 "days_once": int(item["count_days_once"] or 0) if item else 0,
                 "days": set(),
+                "on_time_days": set(),
                 "count": 0,
+                "on_time_count": 0,
                 "quantity": 0,
                 "coins": 0,
                 "payout": 0,
-                "detail": [],
             }
         return entry
 
     for kind in ITEM_KINDS:
         for row in conn.execute(
-            f"SELECT account_id, item_id, title, date, amount, quantity FROM records WHERE {COMPLETION_FILTERS[kind]} AND {where}",
+            f"SELECT account_id, item_id, title, date, amount, quantity, on_time FROM records WHERE {COMPLETION_FILTERS[kind]} AND {where}",
             params,
         ).fetchall():
             entry = cell_for(kind, row)
             entry["count"] += 1
             entry["days"].add(str(row["date"])[:10])
+            if row["on_time"]:
+                entry["on_time_count"] += 1
+                entry["on_time_days"].add(str(row["date"])[:10])
             entry["quantity"] += int(row["quantity"] or 0)
             entry["coins"] += int(row["amount"])
     # 结算记录挂在同一个项目上，所以它们的积分单独累计，不掺进完成所得里。
+    # 负分按项目×孩子并进格子，不逐笔列；奖励只计入表格。
+    miss_rows: dict[tuple[str, int], dict[str, Any]] = {}
     for row in conn.execute(
         f"""
-        SELECT account_id, item_kind, item_id, title, date, amount, source FROM records
+        SELECT account_id, item_kind, item_id, title, date, amount FROM records
         WHERE {where} AND item_kind IN ('earn', 'deduct') AND item_id IS NOT NULL AND {SETTLEMENT_SOURCE_PREDICATE}
         ORDER BY date, id
         """,
         params,
     ).fetchall():
         entry = cell_for(row["item_kind"], row)
-        entry["payout"] += int(row["amount"])
-        entry["detail"].append(
-            {
-                "title": str(row["title"]),
-                "amount": int(row["amount"]),
-                "source": str(row["source"]),
-                "start": period_start(unit, row["date"]),
-            }
-        )
-    # 「同一天多次只算 1 次」的项目按窗口里的不同天数计，与 completion_count() 同一口径。
+        amount = int(row["amount"])
+        entry["payout"] += amount
+        if amount < 0:
+            kind = row["item_kind"]
+            item_id = int(row["item_id"])
+            miss = miss_rows.setdefault(
+                (kind, item_id),
+                {"kind": kind, "item_id": item_id, "name": entry["name"], "cells": [0] * len(children), "total": 0},
+            )
+            position = column_of.get(int(row["account_id"]))
+            if position is not None:
+                miss["cells"][position] += amount
+            miss["total"] += amount
+    result["misses"] = sorted(miss_rows.values(), key=lambda miss: (-abs(miss["total"]), miss["name"]))
+    # 完成量与 completion_count() 同口径：时限/时长只数达标，日一次则再折成天数。
     for entry in entries.values():
-        if entry["measure"] == "count" and entry["days_once"]:
+        if entry["measure"] != "count":
+            continue
+        if entry["item_type"] in ("deadline", "duration"):
+            entry["count"] = len(entry["on_time_days"]) if entry["days_once"] else entry["on_time_count"]
+        elif entry["days_once"]:
             entry["count"] = len(entry["days"])
 
     for row in conn.execute(
@@ -2393,7 +2565,7 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
                     "total": {"count": 0, "quantity": 0, "coins": 0, "payout": 0},
                 }
             row["cells"][position] = {
-                key: entry[key] for key in ("measure", "count", "quantity", "coins", "payout", "detail")
+                key: entry[key] for key in ("measure", "count", "quantity", "coins", "payout")
             }
             for key in row["total"]:
                 row["total"][key] += entry[key]
@@ -2490,6 +2662,23 @@ def analytics_payload(conn: sqlite3.Connection, account_ids: list[int], days: in
             "balance": sum(item["balance"] for item in comparison),
         },
     }
+
+
+def monthly_stats_payload(conn: sqlite3.Connection, account_ids: list[int], year: int, month: int) -> dict[str, Any]:
+    """某个月每天、每个孩子分别的得失分：表格行=孩子、列=天。"""
+    last = date(year + 1, 1, 1) - timedelta(days=1) if month == 12 else date(year, month + 1, 1) - timedelta(days=1)
+    dates = [f"{year}-{month:02d}-{day:02d}" for day in range(1, last.day + 1)]
+    children = scope_children(conn, account_ids)
+    rows = []
+    for child in children:
+        daily = daily_series(conn, int(child["id"]), dates)
+        rows.append({
+            "account_id": int(child["id"]),
+            "name": child["display_name"],
+            "avatar": child["avatar"],
+            **daily,
+        })
+    return {"year": year, "month": month, "days": dates, "children": rows}
 
 
 XML_HEADER = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -2981,7 +3170,7 @@ def state_payload(conn: sqlite3.Connection, user: sqlite3.Row) -> dict[str, Any]
     settle_target_rules(conn, settle_ids, AUTO_SETTLE_UNITS)
     settle_streaks(conn, settle_ids, AUTO_SETTLE_UNITS)
     records = conn.execute(
-        "SELECT id, title, amount, type, date, time, source, quantity, item_kind, item_id FROM records WHERE account_id = ? ORDER BY id DESC",
+        "SELECT id, title, amount, type, date, time, source, quantity, duration, on_time, item_kind, item_id FROM records WHERE account_id = ? ORDER BY id DESC",
         (account_id,),
     ).fetchall() if account_id is not None else []
     earn_items = [
@@ -3014,7 +3203,7 @@ def state_payload(conn: sqlite3.Connection, user: sqlite3.Row) -> dict[str, Any]
         "gamification": gamification_payload(conn, account_id),
         "account_overview": account_overview_rows(conn) if is_admin else [],
         "account_logs": account_log_rows(conn) if is_admin else [],
-        "item_library": {kind: item_rows(conn, kind) for kind in ITEM_TABLES} if is_admin else None,
+        "item_library": library_payload(conn) if is_admin else None,
         "item_bindings": binding_state(conn, child_ids) if is_admin else None,
         "item_rules": rule_override_state(conn, child_ids) if is_admin else None,
         "recent_flow": recent_flow_payload(conn, settle_ids) if settle_ids else None,
@@ -3661,6 +3850,35 @@ def noted_title(note: str, name: str) -> str:
     return f"{name}（{note}）" if note else name
 
 
+def log_values_for_item(item: dict[str, Any], kind: str, raw_duration: Any) -> tuple[int, int | None, int]:
+    """用时在这里换算分值和达标标记；勾选型不写用时，结算与统计都读同一份 on_time。"""
+    # load_bound_item 给的是存储里的正分值，方向由 kind 决定，别从 item 的符号反推。
+    sign = -1 if kind == "deduct" else 1
+    base = abs(int(item["points"]))
+    item_type = item_type_of(item)
+    if item_type == "check":
+        return sign * base, None, 0
+    minutes = positive_int(raw_duration, "实际用时")
+    target = int(item["target_minutes"] or 0)
+    if item_type == "deadline":
+        if kind == "deduct":
+            # 扣分上限只数违规：按时不扣分也不进周期账，超时才按 on_time=1 计数。
+            if minutes <= target:
+                return 0, 0, minutes
+            # 超时扣分没单独配就回退到项目积分，免得必填的积分栏变成摆设。
+            late = abs(int(item["late_points"] or 0)) or base
+            return -late, 1, minutes
+        if minutes <= target:
+            return sign * base, 1, minutes
+        return -abs(int(item["late_points"] or 0)), 0, minutes
+    unit = max(int(item["unit_minutes"] or DEFAULT_UNIT_MINUTES), 1)
+    if kind == "deduct" and minutes < target:
+        # 时长型扣分未满目标不计分，和加分方向「满目标才达标」对齐。
+        return 0, 0, minutes
+    amount = max(1, math.floor(base * minutes / unit + 0.5))
+    return sign * amount, (1 if minutes >= target else 0), minutes
+
+
 def insert_record(
     conn: sqlite3.Connection,
     account_id: int,
@@ -3674,12 +3892,14 @@ def insert_record(
     item_id: int | None,
     source: str,
     quantity: int = 0,
+    duration: int = 0,
+    on_time: int | None = None,
     created_at: str | None = None,
 ) -> int:
     cursor = conn.execute(
         """
-        INSERT INTO records(account_id, title, amount, type, date, time, created_at, item_kind, item_id, source, quantity)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO records(account_id, title, amount, type, date, time, created_at, item_kind, item_id, source, quantity, duration, on_time)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             account_id,
@@ -3693,6 +3913,8 @@ def insert_record(
             item_id,
             source,
             quantity,
+            duration,
+            on_time,
         ),
     )
     return int(cursor.lastrowid)
@@ -3718,6 +3940,8 @@ def create_transaction():
             transaction_type = "income"
             item_kind = None
             quantity = 0
+            duration = 0
+            on_time: int | None = None
             raw_item_id = payload.get("item_id")
             if raw_item_id is None:
                 raw_item_id = payload.get("reward_id")
@@ -3731,6 +3955,11 @@ def create_transaction():
                     # 数量口径的项目只记录做了多少；分值要等窗口结算才到账。
                     quantity = positive_int(payload.get("quantity") or 0, "数量")
                     amount = 0
+                elif item is not None:
+                    amount, on_time, duration = log_values_for_item(item, item_kind, payload.get("duration"))
+                    if amount > 0 and user["role"] == "child":
+                        amount = adjusted_earn_coins(conn, account_id, amount)
+                    transaction_type = "income" if amount >= 0 else "expense"
                 else:
                     points = positive_int(points_value)
                     amount = adjusted_earn_coins(conn, account_id, points) if user["role"] == "child" else points
@@ -3739,9 +3968,10 @@ def create_transaction():
                 if item is not None:
                     name, points_value = noted_title(name, item["name"]), item["points"]
                     item_kind = "deduct"
-                points = positive_int(points_value)
-                amount = -points
-                transaction_type = "expense"
+                    amount, on_time, duration = log_values_for_item(item, item_kind, payload.get("duration"))
+                else:
+                    amount = -positive_int(points_value)
+                transaction_type = "expense" if amount <= 0 else "income"
             elif kind == "exchange":
                 item = load_bound_item(conn, "reward", item_id, account_id, "兑换奖励")
                 if item is not None:
@@ -3773,8 +4003,8 @@ def create_transaction():
                         quantity = positive_int(payload.get("quantity"), "数量")
                         amount = 0
                     else:
-                        amount = int(item["points"]) if manual_kind == "earn" else -int(item["points"])
-                        transaction_type = "income" if amount > 0 else "expense"
+                        amount, on_time, duration = log_values_for_item(item, item_kind, payload.get("duration"))
+                        transaction_type = "income" if amount >= 0 else "expense"
                 else:
                     amount = int_field(points_value, "积分数值")
                     if amount == 0:
@@ -3789,7 +4019,7 @@ def create_transaction():
             transaction_time = str(payload.get("time") or current_time())[:5]
             if not name:
                 name = transaction_date
-            if user["role"] == "child" and amount < 0 and kind not in ("exchange", "cash_exchange"):
+            if user["role"] == "child" and amount < 0 and kind not in ("exchange", "cash_exchange", "earn"):
                 return api_error("孩子账号不能扣除积分", 403)
             if item_kind == "earn":
                 ensure_submit_cap(conn, item_id, account_id, transaction_date)
@@ -3799,8 +4029,8 @@ def create_transaction():
                     """
                     INSERT INTO point_requests(
                         account_id, requester_id, kind, title, amount, type, date, time, created_at,
-                        item_kind, item_id, source, quantity
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_kind, item_id, source, quantity, duration, on_time
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id,
@@ -3816,6 +4046,8 @@ def create_transaction():
                         item_id if item_kind else None,
                         source,
                         quantity,
+                        duration,
+                        on_time,
                     ),
                 )
                 return jsonify({"request_submitted": True, "request_id": cursor.lastrowid, **state_payload(conn, user)}), 202
@@ -3831,6 +4063,8 @@ def create_transaction():
                 item_id=item_id if item_kind else None,
                 source=source,
                 quantity=quantity,
+                duration=duration,
+                on_time=on_time,
             )
             # 兑换不能把余额花成负数，加/扣分与补录可以；先落账再查余额，写锁让并发兑换排队，
             # 后到的那笔此时才看得见前一笔的扣款。
@@ -3888,6 +4122,8 @@ def approve_request(request_id: int):
             item_id=point_request["item_id"],
             source=point_request["source"] or point_request["kind"],
             quantity=point_request["quantity"] or 0,
+            duration=point_request["duration"] or 0,
+            on_time=point_request["on_time"],
         )
         # 审批通过的记录可能落在一个已经闭合的窗口里，所以它和别的记录一样重算自己的项目。
         regrade_after_log(
@@ -3939,14 +4175,19 @@ def undo_transaction(record_id: int):
         return jsonify(state_payload(conn, user))
 
 
-def item_form_values(kind: str, payload: dict[str, Any], icon: str) -> tuple[str, int, dict[str, Any] | None]:
-    """项目表单里新建和编辑共用的一套校验；不合法就抛 ValueError，由入口转成提示。图标各入口的默认值不同，所以由调用方算好传进来。"""
+def item_form_values(
+    kind: str, payload: dict[str, Any], icon: str, item_type: str
+) -> tuple[str, int, dict[str, Any] | None]:
+    """项目表单里新建和编辑共用的一套校验；不合法就抛 ValueError，由入口转成提示。
+
+    图标默认值与类型来源都由调用方定：新建时从载荷读，编辑时锁成库里的现有类型。
+    """
     name = str(payload.get("name", "")).strip()
     if not name:
         raise ValueError("项目名称不能为空")
     if not valid_project_icon(icon):
         raise ValueError("项目图片类型无效")
-    return name, positive_int(payload.get("points")), item_rule_payload(kind, payload)
+    return name, positive_int(payload.get("points")), item_rule_payload(kind, payload, item_type)
 
 
 @app.post("/api/items/<kind>")
@@ -3957,15 +4198,21 @@ def create_item(kind: str):
     payload = request.get_json(silent=True) or {}
     icon = str(payload.get("icon") or ITEM_DEFAULT_ICONS[kind])
     try:
-        name, points, rule = item_form_values(kind, payload, icon)
+        item_type = item_rule_type(payload) if kind in ITEM_KINDS else "check"
+        name, points, rule = item_form_values(kind, payload, icon, item_type)
     except ValueError as exc:
         return api_error(str(exc))
     with connection() as conn:
         table = ITEM_TABLES[kind]
-        if has_duplicate_item_name(conn, table, name):
+        if has_duplicate_item_name(conn, kind, name):
             return api_error("已有同名项目，请换个名称")
         columns = ["name", "points", "icon"]
         values: list[Any] = [name, points, icon]
+        if kind in ITEM_KINDS:
+            columns.insert(0, "direction")
+            values.insert(0, kind)
+            columns.append("item_type")
+            values.append(item_type)
         columns.append("sort_order")
         values.append(conn.execute(f"SELECT COALESCE(MAX(sort_order), 0) + 1 FROM {table}").fetchone()[0])
         if rule is not None:
@@ -3999,27 +4246,44 @@ def item_detail(kind: str, item_id: int):
             return jsonify({"deleted": True})
         payload = request.get_json(silent=True) or {}
         icon = str(payload.get("icon") or existing["icon"] or ITEM_DEFAULT_ICONS[kind])
+        if kind in ITEM_KINDS:
+            requested_direction = str(payload.get("direction") or kind).strip().lower()
+            requested_type = str(payload.get("item_type") or existing["item_type"]).strip().lower()
+            if requested_direction not in ITEM_KINDS or requested_type not in ITEM_TYPES:
+                return api_error("项目方向或类型无效")
+            core_changed = requested_direction != kind or requested_type != str(existing["item_type"])
+            if core_changed and (kind, item_id) in core_locked_item_ids(conn):
+                return api_error("项目已有历史记录，方向和类型不可修改")
+        else:
+            requested_direction = kind
+            requested_type = "check"
+            core_changed = False
         try:
-            name, points, rule = item_form_values(kind, payload, icon)
+            name, points, rule = item_form_values(kind, payload, icon, requested_type)
         except ValueError as exc:
             return api_error(str(exc))
-        if has_duplicate_item_name(conn, table, name, item_id):
+        if has_duplicate_item_name(conn, requested_direction, name, item_id):
             return api_error("已有同名项目，请换个名称")
+        core_columns = "direction = ?, item_type = ?, " if core_changed and kind in ITEM_KINDS else ""
+        core_values = [requested_direction, requested_type] if core_columns else []
         if rule is None:
-            conn.execute(f"UPDATE {table} SET name = ?, points = ?, icon = ? WHERE id = ?", (name, points, icon, item_id))
+            conn.execute(
+                f"UPDATE {table} SET {core_columns}name = ?, points = ?, icon = ? WHERE id = ?",
+                [*core_values, name, points, icon, item_id],
+            )
         else:
             # 改计分规则会重新锚定连续历史；只改提交上限不该抹掉往期。
             changed = any(existing[column] != value for column, value in rule.items() if column in RULE_ANCHOR_FIELDS)
             rule_set_at = existing["rule_set_at"]
-            if changed or (rule_is_active(rule) and not rule_set_at):
+            if core_changed or changed or (rule_is_active(rule) and not rule_set_at):
                 rule_set_at = now_iso()
             assignments = ", ".join(f"{column} = ?" for column in rule)
             conn.execute(
-                f"UPDATE {table} SET name = ?, points = ?, icon = ?, {assignments}, rule_set_at = ? WHERE id = ?",
-                [name, points, icon, *rule.values(), rule_set_at, item_id],
+                f"UPDATE {table} SET {core_columns}name = ?, points = ?, icon = ?, {assignments}, rule_set_at = ? WHERE id = ?",
+                [*core_values, name, points, icon, *rule.values(), rule_set_at, item_id],
             )
         row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
-        return jsonify(row_item(row, kind))
+        return jsonify(row_item(row, requested_direction))
 
 
 @app.post("/api/items/<kind>/reorder")
@@ -4066,7 +4330,7 @@ def update_item_bindings(account_id: int):
                 item_id = positive_int(entry.get("item_id"), "项目")
             except ValueError as exc:
                 return api_error(str(exc))
-            if conn.execute(f"SELECT 1 FROM {ITEM_TABLES[kind]} WHERE id = ?", (item_id,)).fetchone() is None:
+            if item_row(conn, kind, item_id) is None:
                 return api_error("项目不存在", 404)
             validated.append((kind, item_id, bool(entry.get("enabled", True))))
         for kind, item_id, enabled in validated:
@@ -4115,7 +4379,7 @@ def copy_item_rules():
         for kind in ITEM_KINDS:
             for item in scored_items(conn, kind, source_id):
                 try:
-                    rules.append((kind, int(item["id"]), item_rule_payload(kind, item)))
+                    rules.append((kind, int(item["id"]), item_rule_payload(kind, item, item_type_of(item))))
                 except ValueError as exc:
                     return api_error(str(exc))
         # 目标没有自己的快照时，锚点从库规则继承；来源是系统库时库规则就是来源本身。
@@ -4174,7 +4438,7 @@ def update_item_rule(account_id: int):
             # 源孩子的规则也走同一套覆盖合并再读出来，抄过来的才是他实际计分的口径。
             body = effective_item(conn, kind, row, source_id)
         try:
-            rule = item_rule_payload(kind, body)
+            rule = item_rule_payload(kind, body, item_type_of(row))
         except ValueError as exc:
             return api_error(str(exc))
         save_item_rule(conn, kind, item_id, account_id, rule, existing if existing is not None else row)
@@ -4209,6 +4473,22 @@ def get_analytics():
         else:
             account_ids = child_account_ids(conn)
         return jsonify(analytics_payload(conn, account_ids, days, unit, period_count))
+
+
+@app.get("/api/monthly-stats")
+@require_user
+def get_monthly_stats():
+    try:
+        year = positive_int(request.args.get("year"), "年份")
+        month = positive_int(request.args.get("month"), "月份")
+        if not 1 <= month <= 12:
+            raise ValueError("月份只能选 1-12")
+    except ValueError as exc:
+        return api_error(str(exc))
+    with connection() as conn:
+        user = current_user(conn)
+        account_ids = [int(user["id"])] if user["role"] == "child" else child_account_ids(conn)
+        return jsonify(monthly_stats_payload(conn, account_ids, year, month))
 
 
 @app.post("/api/targets/export")

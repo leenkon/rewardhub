@@ -10,3 +10,5 @@ points_data/
 build/
 dist/
 *.spec
+.playwright-cli/
+.workbuddy/

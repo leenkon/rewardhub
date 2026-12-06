@@ -75,7 +75,7 @@ class PointsManagerApiTests(unittest.TestCase):
             conn.execute("DELETE FROM announcements")
             conn.execute("DELETE FROM item_bindings")
             conn.execute("DELETE FROM item_rule_overrides")
-            for table in ("earn_items", "deduct_items", "rewards"):
+            for table in ("score_items", "rewards"):
                 conn.execute(f"DELETE FROM {table}")
 
     def create_child(self, username="child1", display_name="小明", password="child123"):
@@ -109,6 +109,79 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual(data["deduct_items"], [])
         self.assertEqual(data["rewards"], [])
         self.assertEqual(len(data["account_overview"]), 1)
+
+    def test_scoring_directions_share_one_table_but_api_separates_them(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        earn_id = self.create_item("earn", "加分项", 10)
+        deduct_id = self.create_item("deduct", "扣分项", 5)
+        with type(self).connection() as conn:
+            rows = conn.execute("SELECT id, direction, name FROM score_items ORDER BY id").fetchall()
+        self.assertEqual([(row["direction"], row["name"]) for row in rows], [("earn", "加分项"), ("deduct", "扣分项")])
+        state = self.state()
+        self.assertEqual(state["earn_items"][0]["direction"], "earn")
+        self.assertEqual(state["deduct_items"][0]["direction"], "deduct")
+        self.assertEqual(state["earn_items"][0]["id"], earn_id)
+        self.assertEqual(state["deduct_items"][0]["id"], deduct_id)
+        # 没有历史引用时，方向可以在编辑里改，项目整行跟着换到扣分页。
+        response = self.client.put(
+            f"/api/items/earn/{earn_id}",
+            json={"name": "加分项", "points": 10, "direction": "deduct", "item_type": "check"},
+        )
+        self.assertEqual(response.status_code, 200)
+        with type(self).connection() as conn:
+            direction = conn.execute("SELECT direction FROM score_items WHERE id = ?", (earn_id,)).fetchone()["direction"]
+        self.assertEqual(direction, "deduct")
+        state = self.state()
+        moved = next(item for item in state["deduct_items"] if item["id"] == earn_id)
+        self.assertEqual(moved["points"], -10)
+
+    def test_item_type_editable_without_history(self):
+        item_id = self.create_item("earn", "阅读打卡", 5)
+        response = self.client.put(
+            f"/api/items/earn/{item_id}",
+            json={
+                "name": "阅读打卡",
+                "points": 5,
+                "direction": "earn",
+                "item_type": "duration",
+                "target_minutes": 20,
+                "unit_minutes": 10,
+                "late_points": 0,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        state = self.state()
+        library = {row["id"]: row for row in state["item_library"]["earn"]}
+        item = library[item_id]
+        self.assertFalse(item["core_locked"])
+        self.assertEqual(item["item_type"], "duration")
+        self.assertEqual(item["target_minutes"], 20)
+        self.assertEqual(item["unit_minutes"], 10)
+
+    def test_item_core_fields_locked_by_history(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item_id = self.create_item("earn", "完成作业", 10)
+        self.assertEqual(self.client.post("/api/transactions", json={"kind": "earn", "item_id": item_id}).status_code, 201)
+
+        response = self.client.put(
+            f"/api/items/earn/{item_id}",
+            json={"name": "完成作业", "points": 10, "direction": "deduct", "item_type": "check"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("历史记录", response.get_json()["error"])
+        response = self.client.put(
+            f"/api/items/earn/{item_id}",
+            json={"name": "完成作业", "points": 10, "direction": "earn", "item_type": "duration", "target_minutes": 20},
+        )
+        self.assertEqual(response.status_code, 400)
+
+        with type(self).connection() as conn:
+            row = conn.execute("SELECT direction, item_type FROM score_items WHERE id = ?", (item_id,)).fetchone()
+        self.assertEqual((row["direction"], row["item_type"]), ("earn", "check"))
+        library = {row["id"]: row for row in self.state()["item_library"]["earn"]}
+        self.assertTrue(library[item_id]["core_locked"])
 
     def test_login_roles_and_child_isolation(self):
         self.create_child(username="child", display_name="小朋友")
@@ -148,7 +221,7 @@ class PointsManagerApiTests(unittest.TestCase):
 
     def test_first_run_admin_setup(self):
         with type(self).connection() as conn:
-            for table in ("account_logs", "point_requests", "records", "task_assignments", "account_achievements", "tasks", "earn_items", "deduct_items", "rewards", "accounts"):
+            for table in ("account_logs", "point_requests", "records", "task_assignments", "account_achievements", "tasks", "score_items", "rewards", "accounts"):
                 conn.execute(f"DELETE FROM {table}")
 
         try:
@@ -177,7 +250,7 @@ class PointsManagerApiTests(unittest.TestCase):
             )
         finally:
             with type(self).connection() as conn:
-                for table in ("account_logs", "point_requests", "records", "earn_items", "deduct_items", "rewards", "accounts"):
+                for table in ("account_logs", "point_requests", "records", "score_items", "rewards", "accounts"):
                     conn.execute(f"DELETE FROM {table}")
                 type(self).create_admin_account(conn, "admin", "admin123")
 
@@ -349,7 +422,7 @@ class PointsManagerApiTests(unittest.TestCase):
         self.create_child(username="child", display_name="小朋友")
         earn_id = self.create_item("earn", "完成作业", 10)
         state = self.state()
-        self.assertEqual(state["version"], "0.8.18")
+        self.assertEqual(state["version"], type(self).app_module.APP_VERSION)
         self.assertEqual(state["user"]["avatar"], "adult-male")
         self.assertEqual(state["active_child"]["avatar"], "boy")
 
@@ -630,6 +703,228 @@ class PointsManagerApiTests(unittest.TestCase):
         response = self.client.post(f"/api/transactions/{newest['id']}/undo")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["total_points"], 10)
+
+    def test_timed_items_score_by_target_duration(self):
+        self.create_child()
+        deadline = self.client.post("/api/items/earn", json={
+            "name": "按时作业", "points": 10, "item_type": "deadline",
+            "target_minutes": 30, "late_points": 4,
+        }).get_json()
+        duration = self.client.post("/api/items/earn", json={
+            "name": "阅读", "points": 10, "item_type": "duration",
+            "target_minutes": 60, "unit_minutes": 30,
+        }).get_json()
+        self.assertEqual(deadline["item_type"], "deadline")
+        self.assertEqual(duration["unit_minutes"], 30)
+        posts = [
+            {"kind": "earn", "item_id": deadline["id"], "duration": 20},
+            {"kind": "earn", "item_id": deadline["id"], "duration": 45},
+            {"kind": "earn", "item_id": duration["id"], "duration": 90},
+            {"kind": "earn", "item_id": duration["id"], "duration": 20},
+        ]
+        for body in posts:
+            self.assertEqual(self.client.post("/api/transactions", json=body).status_code, 201)
+        state = self.state()
+        self.assertEqual(state["total_points"], 10 - 4 + 30 + 7)
+        records = list(reversed(state["records"]))
+        self.assertEqual([record["amount"] for record in records], [10, -4, 30, 7])
+        self.assertEqual([record["on_time"] for record in records], [1, 0, 1, 0])
+        self.assertEqual([record["duration"] for record in records], [20, 45, 90, 20])
+
+    def test_timed_items_only_count_qualified_completions(self):
+        self.create_child()
+        item = self.client.post("/api/items/earn", json={
+            "name": "限时整理", "points": 2, "item_type": "deadline",
+            "target_minutes": 10, "week_target": 2, "week_bonus": 5,
+        }).get_json()
+        self.client.post("/api/transactions", json={"kind": "earn", "item_id": item["id"], "duration": 30, "late_points": 0})
+        self.client.post("/api/transactions", json={"kind": "earn", "item_id": item["id"], "duration": 8})
+        state = self.state()
+        target = next(row for row in state["earn_items"] if row["id"] == item["id"])
+        self.assertEqual(target["week_count"], 1)
+        self.assertFalse(any(row["source"] == "weekly_bonus" for row in state["records"]))
+
+    def test_deadline_overdue_counts_as_an_unmet_completion(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post("/api/items/earn", json={
+            "name": "限时整理", "points": 2, "item_type": "deadline",
+            "target_minutes": 10, "late_points": 0,
+            "week_target": 1, "week_penalty": 4,
+        }).get_json()
+        self.backdate_rule(item["id"], self.monday(1))
+        response = self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"],
+            "date": (self.monday(1) + timedelta(days=1)).isoformat(),
+            "duration": 30,
+        })
+        self.assertEqual(response.status_code, 201)
+        log = next(row for row in response.get_json()["records"]
+                   if row["item_id"] == item["id"] and row["source"] == "earn")
+        self.assertEqual((log["amount"], log["on_time"]), (0, 0))
+
+        data = self.settle()
+        penalties = [row for row in data["records"] if row["source"] == "weekly_penalty"]
+        self.assertEqual([(row["title"], row["amount"]) for row in penalties], [("限时整理 0/1", -4)])
+        self.assertEqual(self.watermarks(item["id"]), [(self.monday(1).isoformat(), 0, 4)])
+        self.assertEqual(data["total_points"], -4)
+
+    def test_deadline_overdue_starts_the_unmet_streak(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post("/api/items/earn", json={
+            "name": "限时整理", "points": 2, "item_type": "deadline",
+            "target_minutes": 10, "late_points": 3,
+            "week_target": 1, "streak_penalty_weeks": 2, "streak_penalty": 5,
+        }).get_json()
+        self.backdate_rule(item["id"], self.monday(2))
+        for weeks_back in (2, 1):
+            self.assertEqual(self.client.post("/api/transactions", json={
+                "kind": "earn", "item_id": item["id"],
+                "date": (self.monday(weeks_back) + timedelta(days=1)).isoformat(),
+                "duration": 30,
+            }).status_code, 201)
+
+        self.settle()
+        self.assertEqual(
+            [(row["title"], row["amount"]) for row in self.streak_records("target_streak_penalty")],
+            [("限时整理 连续 2 期", -5)],
+        )
+        self.assertEqual(self.streak_records("weekly_penalty"), [])
+        self.assertEqual(self.state()["total_points"], -11)
+
+    def test_deadline_overdue_uses_one_submission_slot(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post("/api/items/earn", json={
+            "name": "限时整理", "points": 5, "item_type": "deadline",
+            "target_minutes": 10, "late_points": 2, "cap_period": "day",
+        }).get_json()
+        self.assertEqual(self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"], "duration": 30,
+        }).status_code, 201)
+        second = self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"], "duration": 5,
+        })
+        self.assertEqual(second.status_code, 400)
+        self.assertIn("每天只能提交 1 次", second.get_json()["error"])
+
+    def test_deduct_deadline_scores_only_when_late(self):
+        self.create_child()
+        item = self.client.post("/api/items/deduct", json={
+            "name": "限时看电视", "points": 5, "item_type": "deadline",
+            "target_minutes": 30, "late_points": 4,
+        }).get_json()
+        for duration in (20, 45):
+            self.assertEqual(self.client.post("/api/transactions", json={
+                "kind": "deduct", "item_id": item["id"], "duration": duration,
+            }).status_code, 201)
+        state = self.state()
+        self.assertEqual(state["total_points"], -4)
+        records = list(reversed(state["records"]))
+        self.assertEqual([record["amount"] for record in records], [0, -4])
+        self.assertEqual([record["on_time"] for record in records], [0, 1])
+        self.assertEqual([record["duration"] for record in records], [20, 45])
+
+        fallback = self.client.post("/api/items/deduct", json={
+            "name": "限时游戏", "points": 6, "item_type": "deadline", "target_minutes": 30,
+        }).get_json()
+        self.assertEqual(self.client.post("/api/transactions", json={
+            "kind": "deduct", "item_id": fallback["id"], "duration": 50,
+        }).status_code, 201)
+        self.assertEqual(self.state()["records"][0]["amount"], -6)
+
+    def test_deduct_duration_scores_only_when_target_reached(self):
+        self.create_child()
+        item = self.client.post("/api/items/deduct", json={
+            "name": "玩游戏", "points": 10, "item_type": "duration",
+            "target_minutes": 60, "unit_minutes": 30,
+        }).get_json()
+        for duration in (20, 90):
+            self.assertEqual(self.client.post("/api/transactions", json={
+                "kind": "deduct", "item_id": item["id"], "duration": duration,
+            }).status_code, 201)
+        state = self.state()
+        self.assertEqual(state["total_points"], -30)
+        records = list(reversed(state["records"]))
+        self.assertEqual([record["amount"] for record in records], [0, -30])
+        self.assertEqual([record["on_time"] for record in records], [0, 1])
+        self.assertEqual([record["duration"] for record in records], [20, 90])
+
+    def test_deduct_timed_cap_counts_violations_only(self):
+        self.create_child()
+        item = self.client.post("/api/items/deduct", json={
+            "name": "限时看电视", "points": 5, "item_type": "deadline",
+            "target_minutes": 30, "late_points": 4,
+            "week_target": 1, "week_bonus": 3,
+        }).get_json()
+        self.backdate_rule(item["id"], self.monday(2), kind="deduct")
+        # 三条按时、两条超时：若上限误数按时次数，扣款会是 -6 而不是 -3。
+        for day_offset, duration in ((1, 10), (2, 20), (3, 25)):
+            self.assertEqual(self.client.post("/api/transactions", json={
+                "kind": "deduct", "item_id": item["id"], "duration": duration,
+                "date": (self.monday(1) + timedelta(days=day_offset)).isoformat(),
+            }).status_code, 201)
+        for day_offset, duration in ((4, 45), (5, 50)):
+            self.assertEqual(self.client.post("/api/transactions", json={
+                "kind": "deduct", "item_id": item["id"], "duration": duration,
+                "date": (self.monday(1) + timedelta(days=day_offset)).isoformat(),
+            }).status_code, 201)
+        settled = self.settle()
+        charges = [row for row in settled["records"] if row["source"] == "over_cap_penalty"]
+        self.assertEqual(
+            [(row["title"], row["amount"]) for row in charges],
+            [("限时看电视 2/1", -3)],
+        )
+
+    def test_child_rule_can_override_target_duration(self):
+        child = self.create_child()
+        item = self.client.post("/api/items/earn", json={
+            "name": "背单词", "points": 10, "item_type": "duration",
+            "target_minutes": 30, "unit_minutes": 30,
+        }).get_json()
+        response = self.client.put(f"/api/item-rules/{child['id']}", json={
+            "kind": "earn", "item_id": item["id"], "target_minutes": 10,
+        })
+        self.assertEqual(response.status_code, 200)
+        effective = next(i for i in self.state()["earn_items"] if i["id"] == item["id"])
+        self.assertEqual((effective["item_type"], effective["target_minutes"]), ("duration", 10))
+        body = {"kind": "earn", "item_id": item["id"], "duration": 15}
+        self.assertEqual(self.client.post("/api/transactions", json=body).status_code, 201)
+        record = self.state()["records"][0]
+        self.assertEqual((record["amount"], record["on_time"]), (5, 1))
+        # 已有记录，类型被锁住：编辑接口拒绝改写，历史不会被重新解释。
+        response = self.client.put(f"/api/items/earn/{item['id']}", json={
+            "name": "背单词", "points": 10, "item_type": "check", "target_minutes": 30, "unit_minutes": 30,
+        })
+        self.assertEqual(response.status_code, 400)
+        state = self.state()
+        base = next(row for row in state["item_library"]["earn"] if row["id"] == item["id"])
+        effective = next(row for row in state["earn_items"] if row["id"] == item["id"])
+        self.assertEqual((base["item_type"], base["target_minutes"]), ("duration", 30))
+        self.assertEqual((effective["item_type"], effective["target_minutes"]), ("duration", 10))
+
+    def test_child_rule_override_keeps_deadline_type_parameters(self):
+        child = self.create_child()
+        item = self.client.post("/api/items/earn", json={
+            "name": "限时整理", "points": 10, "item_type": "deadline",
+            "target_minutes": 30, "late_points": 4,
+        }).get_json()
+        response = self.client.put(f"/api/item-rules/{child['id']}", json={
+            "kind": "earn", "item_id": item["id"], "week_target": 3,
+            "target_minutes": 30, "late_points": 4, "unit_minutes": 30,
+        })
+        self.assertEqual(response.status_code, 200)
+        effective = next(i for i in self.state()["earn_items"] if i["id"] == item["id"])
+        self.assertEqual(
+            (effective["item_type"], effective["target_minutes"], effective["late_points"]),
+            ("deadline", 30, 4),
+        )
+        self.assertEqual(self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"], "duration": 45,
+        }).status_code, 201)
+        record = self.state()["records"][0]
+        self.assertEqual((record["amount"], record["on_time"]), (-4, 0))
 
     def test_note_keeps_the_item_name_and_marks_a_补录(self):
         self.create_child()
@@ -1190,7 +1485,7 @@ class PointsManagerApiTests(unittest.TestCase):
     def backdate_rule(self, item_id, day, kind="earn", account_id=None):
         """把项目库规则、或某个孩子在它上面的快照，锚到被测窗口的起点之前。"""
         if account_id is None:
-            sql, tail = f"UPDATE {kind}_items SET rule_set_at = ? WHERE id = ?", (item_id,)
+            sql, tail = "UPDATE score_items SET rule_set_at = ? WHERE direction = ? AND id = ?", (kind, item_id)
         else:
             sql, tail = (
                 "UPDATE item_rule_overrides SET rule_set_at = ? WHERE item_kind = ? AND item_id = ? AND account_id = ?",
@@ -2288,6 +2583,32 @@ class PointsManagerApiTests(unittest.TestCase):
         )
         self.assertEqual(self.streak_records("target_streak"), [])
 
+    def test_streak_penalty_starts_at_the_first_logged_window(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "补录链",
+                "points": 3,
+                "icon": "book.svg",
+                "week_target": 1,
+                "week_penalty": 2,
+                "streak_penalty_weeks": 2,
+                "streak_penalty": 5,
+            },
+        ).get_json()
+        # 规则锚在 4 周前，首条记录落在 1 周前；中间的空窗没有记录，不该被判未达标。
+        self.backdate_rule(item["id"], self.monday(4))
+        self.manual_entry(item_kind="earn", item_id=item["id"],
+                          date=(self.monday(1) + timedelta(days=1)).isoformat())
+        self.settle()
+
+        # 单窗罚与连续罚都只能从首条记录所在窗口起算：首条已达标，所以都不该出现。
+        self.assertEqual(self.streak_records("target_streak_penalty"), [])
+        self.assertEqual(self.state()["total_points"], 3)
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
     def test_upgrade_moves_a_negative_streak_bonus_into_the_fine(self):
         item_id = self.client.post(
             "/api/items/earn",
@@ -2295,10 +2616,10 @@ class PointsManagerApiTests(unittest.TestCase):
         ).get_json()["id"]
         with type(self).connection() as conn:
             # 罚分单列之前的老安装把它存成负数加分，升级时要搬进罚分列。
-            conn.execute("UPDATE earn_items SET streak_bonus = -5 WHERE id = ?", (item_id,))
+            conn.execute("UPDATE score_items SET streak_bonus = -5 WHERE id = ?", (item_id,))
             self.app_module.ensure_item_schema(conn)
             row = conn.execute(
-                "SELECT streak_weeks, streak_bonus, streak_penalty_weeks, streak_penalty FROM earn_items WHERE id = ?",
+                "SELECT streak_weeks, streak_bonus, streak_penalty_weeks, streak_penalty FROM score_items WHERE id = ?",
                 (item_id,),
             ).fetchone()
         self.assertEqual(tuple(row), (2, 0, 2, 5))
@@ -2310,11 +2631,11 @@ class PointsManagerApiTests(unittest.TestCase):
         ).get_json()["id"]
         with type(self).connection() as conn:
             # 项目带开关列那阵子的老安装把开关存在每个项目上，删掉这列就等于把藏起来的项目放回来。
-            conn.execute("ALTER TABLE earn_items ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
-            conn.execute("ALTER TABLE earn_items ADD COLUMN active_from TEXT")
-            conn.execute("UPDATE earn_items SET active = 0 WHERE id = ?", (item_id,))
+            conn.execute("ALTER TABLE score_items ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+            conn.execute("ALTER TABLE score_items ADD COLUMN active_from TEXT")
+            conn.execute("UPDATE score_items SET active = 0 WHERE id = ?", (item_id,))
             self.app_module.ensure_item_schema(conn)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(earn_items)").fetchall()}
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(score_items)").fetchall()}
         self.assertNotIn("active", columns)
         self.assertNotIn("active_from", columns)
         self.assertIn(item_id, [row["id"] for row in self.state()["item_library"]["earn"]])
@@ -2412,14 +2733,11 @@ class PointsManagerApiTests(unittest.TestCase):
         # 零分记录照样算完成，但只有结算出来的奖金才带积分。
         periods = self.client.get("/api/analytics?days=30").get_json()["item_periods"]
         earned = next(row for row in periods["items"]["earn"] if row["name"] == "计算题")
-        cell = next(cell for cell in earned["cells"] if cell and cell["detail"])
+        cell = next(cell for cell in earned["cells"] if cell and cell["payout"])
         self.assertEqual((cell["measure"], earned["total"]["count"], earned["total"]["quantity"]), ("quantity", 2, 27))
         self.assertEqual((earned["total"]["coins"], earned["total"]["payout"]), (0, 9))
-        # 奖惩分列是合计，下面的明细就是它背后的结算记录。
-        self.assertEqual(
-            [(row["title"], row["source"], row["amount"]) for row in cell["detail"]],
-            [("计算题 27/10", "weekly_bonus", 9)],
-        )
+        # 奖励只计入奖惩分列，不进未达标汇总。
+        self.assertEqual(periods["misses"], [])
         self.assertEqual([row["name"] for row in periods["items"]["deduct"] if row["name"] == "计算题"], [])
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -2460,6 +2778,34 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual((row["day_counts"][day], row["week_count"]), (4, 4))
         self.assertEqual(self.state()["total_points"], -5)
         self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_misses_matrix_groups_by_item_and_child(self):
+        child = self.create_child()
+        other = self.create_child(username="child2", display_name="另一个孩子")
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        first = self.quantity_item("练字", week_target=10, week_penalty=5, target_measure="quantity")
+        second = self.quantity_item("口算", week_target=10, week_penalty=3, target_measure="quantity")
+        for item in (first, second):
+            self.backdate_rule(item["id"], self.monday(1))
+            day = (self.monday(1) + timedelta(days=2)).isoformat()
+            self.assertEqual(self.submit_earn(item["id"], date=day, quantity=3).status_code, 201)
+        self.settle()
+
+        table = self.client.get("/api/analytics?days=30").get_json()["item_periods"]
+        children = table["children"]
+        child_col = [row["id"] for row in children].index(child["id"])
+        other_col = [row["id"] for row in children].index(other["id"])
+        misses = {row["name"]: row for row in table["misses"]}
+        self.assertEqual(set(misses), {"练字", "口算"})
+        self.assertEqual((misses["练字"]["kind"], misses["练字"]["total"]), ("earn", -5))
+        self.assertEqual((misses["口算"]["kind"], misses["口算"]["total"]), ("earn", -3))
+        # 每个项目一行、每个孩子一列：扣分归到本人格子，另一个孩子留 0。
+        self.assertEqual(misses["练字"]["cells"][child_col], -5)
+        self.assertEqual(misses["练字"]["cells"][other_col], 0)
+        self.assertEqual(misses["口算"]["cells"][child_col], -3)
+        self.assertEqual(misses["口算"]["cells"][other_col], 0)
+        for item in (first, second):
+            self.client.delete(f"/api/items/earn/{item['id']}")
 
     def test_quantity_streak_counts_windows_on_cumulative_quantity(self):
         child = self.create_child()
@@ -2952,6 +3298,39 @@ class PointsManagerApiTests(unittest.TestCase):
         child_data = self.client.get("/api/analytics?days=30&account_id=%s" % second["id"]).get_json()
         self.assertEqual([row["account_id"] for row in child_data["series"]], [first["id"]])
 
+    def test_monthly_stats_by_day_and_child(self):
+        first = self.create_child(username="kid-month-a")
+        second = self.create_child(username="kid-month-b")
+        earn_id = self.create_item("earn", "月度作业", 10)
+        today = date.today()
+        day = today.day
+        month_day = today.isoformat()
+        self.client.post("/api/auth/select-child", json={"child_id": first["id"]})
+        self.client.post("/api/transactions", json={"kind": "earn", "item_id": earn_id, "date": month_day})
+        self.client.post("/api/transactions", json={"kind": "deduct", "points": 4, "name": "迟到", "date": month_day})
+        self.client.post("/api/auth/select-child", json={"child_id": second["id"]})
+        self.client.post("/api/transactions", json={"kind": "earn", "item_id": earn_id, "date": month_day})
+
+        query = f"/api/monthly-stats?year={today.year}&month={today.month}"
+        data = self.client.get(query).get_json()
+        self.assertEqual((data["year"], data["month"]), (today.year, today.month))
+        expected_days = (date(today.year + 1, 1, 1) if today.month == 12 else date(today.year, today.month + 1, 1)) - timedelta(days=1)
+        self.assertEqual(len(data["days"]), expected_days.day)
+        rows = {row["account_id"]: row for row in data["children"]}
+        self.assertEqual(set(rows), {first["id"], second["id"]})
+        self.assertEqual(rows[first["id"]]["gained"][day - 1], 10)
+        self.assertEqual(rows[first["id"]]["lost"][day - 1], 4)
+        self.assertEqual(rows[first["id"]]["net"][day - 1], 6)
+        self.assertEqual(rows[second["id"]]["gained"][day - 1], 10)
+        self.assertEqual(rows[second["id"]]["lost"][day - 1], 0)
+
+        self.assertEqual(self.client.get("/api/monthly-stats?year=2026&month=13").status_code, 400)
+        self.assertEqual(self.client.get("/api/monthly-stats?year=bad&month=1").status_code, 400)
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/auth/login", json={"username": "kid-month-a", "password": "child123"})
+        child_data = self.client.get(query).get_json()
+        self.assertEqual([row["account_id"] for row in child_data["children"]], [first["id"]])
+
     def test_target_sheet_exports_workbook(self):
         sheet_namespace = "{%s}" % self.app_module.SHEET_NS
         long_rule = "每次+5 · 每周3次 · 超额每次+1 · 未达标-2 · 连续2期达标额外+3"
@@ -3298,9 +3677,12 @@ class ItemLibraryMigrationTests(unittest.TestCase):
                 app_module.init_db()
                 with contextlib.closing(sqlite3.connect(database)) as conn:
                     conn.row_factory = sqlite3.Row
-                    columns = {row["name"] for row in conn.execute("PRAGMA table_info(earn_items)").fetchall()}
+                    columns = {row["name"] for row in conn.execute("PRAGMA table_info(score_items)").fetchall()}
                     self.assertNotIn("account_id", columns)
-                    library = {row["name"]: row["id"] for row in conn.execute("SELECT id, name FROM earn_items").fetchall()}
+                    library = {
+                        row["name"]: row["id"]
+                        for row in conn.execute("SELECT id, name FROM score_items WHERE direction = 'earn'").fetchall()
+                    }
                     self.assertEqual(library.keys(), {"完成作业", "阅读30分钟", "练琴"})
                     exclusions = {
                         (row["account_id"], row["item_kind"], row["item_id"])
@@ -3310,8 +3692,41 @@ class ItemLibraryMigrationTests(unittest.TestCase):
                     self.assertIn((3, "earn", library["阅读30分钟"]), exclusions)
                     record = conn.execute("SELECT item_kind, item_id, source FROM records WHERE account_id = 2").fetchone()
                     self.assertEqual((record["item_kind"], record["item_id"], record["source"]), ("earn", library["完成作业"], "earn"))
-                    icons = {row["icon"] for row in conn.execute("SELECT icon FROM earn_items").fetchall()}
+                    icons = {row["icon"] for row in conn.execute("SELECT icon FROM score_items").fetchall()}
                     self.assertTrue(all(icon.endswith(".svg") for icon in icons))
+                    deductions = {
+                        row["name"]: row["id"]
+                        for row in conn.execute("SELECT id, name FROM score_items WHERE direction = 'deduct'").fetchall()
+                    }
+                    self.assertEqual(deductions, {"迟到": max(library.values()) + 1})
+            finally:
+                app_module.DATA_DIR, app_module.DATABASE_PATH = original
+
+    def test_legacy_items_without_icon_column_get_direction_defaults(self):
+        import app as app_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            database = data_dir / "points.db"
+            self.build_legacy_database(database)
+            with contextlib.closing(sqlite3.connect(database)) as conn:
+                conn.execute("ALTER TABLE earn_items DROP COLUMN icon")
+                conn.execute("ALTER TABLE deduct_items DROP COLUMN icon")
+                conn.commit()
+            original = (app_module.DATA_DIR, app_module.DATABASE_PATH)
+            app_module.DATA_DIR, app_module.DATABASE_PATH = data_dir, database
+            try:
+                app_module.init_db()
+                with contextlib.closing(sqlite3.connect(database)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    earn_icons = {row["icon"] for row in conn.execute("SELECT icon FROM score_items WHERE direction = 'earn'")}
+                    deduct_icons = {row["icon"] for row in conn.execute("SELECT icon FROM score_items WHERE direction = 'deduct'")}
+                    self.assertEqual(earn_icons, {"points.svg"})
+                    self.assertEqual(deduct_icons, {"warning.svg"})
+                    self.assertEqual({row["item_type"] for row in conn.execute("SELECT item_type FROM score_items")}, {"check"})
+                    for table in ("records", "point_requests"):
+                        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                        self.assertTrue({"duration", "on_time"} <= columns)
             finally:
                 app_module.DATA_DIR, app_module.DATABASE_PATH = original
 
