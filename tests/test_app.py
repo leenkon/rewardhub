@@ -1667,6 +1667,46 @@ class PointsManagerApiTests(unittest.TestCase):
         )
         self.client.delete(f"/api/items/earn/{item['id']}")
 
+    def test_state_auto_settles_closed_weeks_without_a_new_log(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post("/api/items/earn", json={
+            "name": "自动结算", "points": 1, "icon": "book.svg",
+            "week_target": 4, "week_penalty": 3,
+        }).get_json()
+        self.backdate_rule(item["id"], self.monday(3))
+        # 直接写历史记录，模拟窗口关闭后再也没有新记录来触发惰性结算。
+        with type(self).connection() as conn:
+            for day, times in ((self.monday(2) + timedelta(days=1), 1),
+                               (self.monday(1) + timedelta(days=1), 2)):
+                for _ in range(times):
+                    conn.execute(
+                        "INSERT INTO records(account_id, title, amount, type, date, time, created_at, "
+                        "item_kind, item_id, source, quantity, duration, on_time) "
+                        "VALUES (?, ?, 1, 'income', ?, '12:00', ?, 'earn', ?, 'earn', 0, 0, NULL)",
+                        (child["id"], item["name"], day.isoformat(),
+                         day.isoformat() + "T12:00:00", item["id"]),
+                    )
+        with type(self).connection() as conn:
+            before = conn.execute(
+                "SELECT COUNT(*) FROM records WHERE item_id = ? AND source = 'weekly_penalty'", (item["id"],)
+            ).fetchone()[0]
+        self.assertEqual(before, 0)
+
+        penalties = [row for row in self.state()["records"] if row["source"] == "weekly_penalty"]
+        self.assertEqual(
+            [(row["title"], row["amount"]) for row in sorted(penalties, key=lambda row: row["date"])],
+            [("自动结算 1/4", -3), ("自动结算 2/4", -3)],
+        )
+        self.assertEqual(
+            [row["week_start"] for row in self.settlement_rows(item["id"])],
+            [self.monday(2).isoformat(), self.monday(1).isoformat()],
+        )
+        # 再读一次不应重复写账。
+        self.assertEqual(
+            len([row for row in self.state()["records"] if row["source"] == "weekly_penalty"]), 2
+        )
+
     def test_late_approval_recomputes_a_closed_window(self):
         child = self.create_child()
         item = self.client.post(
@@ -1993,6 +2033,31 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual(
             [(row["week_start"], row["bonus"]) for row in self.settlement_rows(item["id"])],
             [(self.monday(2).isoformat(), 5), (self.monday(1).isoformat(), 9)],
+        )
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_forced_regrade_reports_net_change_not_rewritten_rows(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={"name": "净变化项目", "points": 5, "icon": "book.svg", "week_target": 1, "week_bonus": 5},
+        ).get_json()
+        self.backdate_rule(item["id"], self.monday(2))
+        self.grant(item["id"], weeks_back=2, times=2)
+        self.grant(item["id"], weeks_back=1, times=2)
+        self.settle("week", self.monday(1).isoformat())
+        before = self.state()
+        self.assertTrue(any(row["source"] == "weekly_bonus" for row in before["records"]))
+
+        # 规则没变就重算：先删后写，账上净变化为 0，不能把重写行报成新增。
+        settled = self.settle("week", self.monday(1).isoformat(), force=True)
+        self.assertEqual(settled["settlement"]["entries"], 0)
+        self.assertEqual(settled["settlement"]["points"], 0)
+        self.assertEqual(settled["total_points"], before["total_points"])
+        self.assertEqual(
+            sorted(row["amount"] for row in settled["records"] if row["source"] == "weekly_bonus"),
+            sorted(row["amount"] for row in before["records"] if row["source"] == "weekly_bonus"),
         )
         self.client.delete(f"/api/items/earn/{item['id']}")
 

@@ -52,7 +52,7 @@ def generated_secret_key() -> str:
 # Compose 转发的是 "${SECRET_KEY:-}"，所以未设置时传来的是空串，而不是根本没有这个变量。
 SECRET_KEY = os.getenv("SECRET_KEY") or generated_secret_key()
 PASSWORD_ITERATIONS = 240_000
-APP_VERSION = "0.8.31"
+APP_VERSION = "0.8.34"
 CHILD_AVATARS = {"boy", "girl"}
 ADULT_AVATARS = {"adult-male", "adult-female"}
 
@@ -174,8 +174,8 @@ XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SETTLE_LOOKBACK_PERIODS = {"day": 84, "week": 12, "month": 12, "quarter": 4, "year": 2}
 RULE_UNITS = ("day", "week", "month", "quarter", "year")
 RULE_UNIT_SHORT_TEXT = {"day": "天", "week": "周", "month": "月", "quarter": "季", "year": "年"}
-AUTO_SETTLE_UNITS = ("day",)
-MANUAL_SETTLE_UNITS = tuple(unit for unit in RULE_UNITS if unit not in AUTO_SETTLE_UNITS)
+AUTO_SETTLE_UNITS = RULE_UNITS  # 首次访问自动补齐所有已闭合窗口，不依赖窗口关闭后还有没有新记录
+MANUAL_SETTLE_UNITS = tuple(unit for unit in RULE_UNITS if unit != "day")
 SETTLE_UNIT_ALL = "all"
 TARGET_MEASURES = ("count", "quantity")
 # 比一个单位更长的窗口都从这个固定的周一起算，于是所有账号的窗口边界一致。
@@ -4563,7 +4563,7 @@ def list_settlement_periods():
 @app.post("/api/settlements/run")
 @require_admin
 def run_settlement():
-    """按需判定某个期次单位下所有已闭合的窗口；按天的规则仍然在每次页面加载时继续结算。"""
+    """按需判定某个期次单位的窗口；force 先删后写，所以报净变化而不是新插入的行数。"""
     payload = request.get_json(silent=True) or {}
     unit = str(payload.get("unit") or "").strip().lower()
     if unit != SETTLE_UNIT_ALL and unit not in MANUAL_SETTLE_UNITS:
@@ -4582,23 +4582,34 @@ def run_settlement():
         if period_end(unit, period_start(unit, period)) >= current_date():
             return api_error(f"{period_label(unit, period_start(unit, period))}尚未结束，不能结算")
     units = RULE_UNITS if unit == SETTLE_UNIT_ALL else (unit,)
+    # 结算账的条数与总分：force 是先删后写，新行数不代表账上净变化。
+    source_placeholders = ", ".join("?" * len(AUTO_SETTLEMENT_SOURCES))
+
+    def settlement_totals(conn: sqlite3.Connection) -> tuple[int, int]:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS entries, COALESCE(SUM(amount), 0) AS points FROM records
+            WHERE source IN ({source_placeholders})
+            """,
+            AUTO_SETTLEMENT_SOURCES,
+        ).fetchone()
+        return int(row["entries"]), int(row["points"])
+
     with connection() as conn:
         user = current_user(conn)
         account_ids = child_account_ids(conn)
-        newest = int(conn.execute("SELECT COALESCE(MAX(id), 0) AS id FROM records").fetchone()["id"])
+        before_entries, before_points = settlement_totals(conn)
         if force:
             regrade_windows(conn, account_ids, unit, period)
         settle_target_rules(conn, account_ids, units, period)
         settle_streaks(conn, account_ids, units, period)
-        written = conn.execute(
-            f"""
-            SELECT COUNT(*) AS entries, COALESCE(SUM(amount), 0) AS points FROM records
-            WHERE id > ? AND source IN ({", ".join("?" * len(AUTO_SETTLEMENT_SOURCES))})
-            """,
-            (newest, *AUTO_SETTLEMENT_SOURCES),
-        ).fetchone()
+        after_entries, after_points = settlement_totals(conn)
         result = state_payload(conn, user)
-        result["settlement"] = {"unit": unit, "entries": int(written["entries"]), "points": int(written["points"])}
+        result["settlement"] = {
+            "unit": unit,
+            "entries": after_entries - before_entries,
+            "points": after_points - before_points,
+        }
         return jsonify(result)
 
 

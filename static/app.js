@@ -273,7 +273,7 @@ function updateAccountUi() {
     selector.classList.toggle("hidden", !children.length);
     selector.innerHTML = children.map((child) => `<option value="${child.id}">${escapeHtml(child.display_name)}</option>`).join("");
     selector.value = String(appState.data.active_child_id || "");
-    // 结算栏是静态结构，所以期次列表每个单位只加载一次，不是每次渲染都拉。
+    // 核算栏是静态结构，所以期次列表每个单位只加载一次，不是每次渲染都拉。
     if (appState.settlePeriodUnit !== document.getElementById("settle-unit").value) loadSettlePeriods();
   } else {
     selector.classList.add("hidden");
@@ -283,8 +283,9 @@ function updateAccountUi() {
 function syncSettleRun() {
   const unit = document.getElementById("settle-unit");
   const option = document.getElementById("settle-period").selectedOptions[0];
-  // settlePeriodUnit 记录这份列表最近一次加载归属的单位，所以重载进行中或失败时，结算保持不可点。
-  document.getElementById("settle-run").disabled = unit.value !== appState.settlePeriodUnit || option?.dataset.closed !== "1";
+  // settlePeriodUnit 记录这份列表最近一次加载归属的单位，所以重载进行中或失败时，核算保持不可点。
+  // 只列已结算期次，所以选中即代表可重算；没选中（列表空）时保持禁用。
+  document.getElementById("settle-run").disabled = unit.value !== appState.settlePeriodUnit || !option;
 }
 
 let settlePeriodRequest = 0;
@@ -293,16 +294,19 @@ async function loadSettlePeriods() {
   const requestId = ++settlePeriodRequest;
   const unit = document.getElementById("settle-unit").value;
   const select = document.getElementById("settle-period");
-  // 结算跑完后也会重载，所以要把管理员正在看的那一期留住。
+  // 重算跑完后也会重载，所以要把管理员正在看的那一期留住。
   const previous = select.value;
   syncSettleRun();
   try {
     const data = await api(`/api/settlements/periods?unit=${encodeURIComponent(unit)}`);
     if (requestId !== settlePeriodRequest) return;
+    // 只列已闭合期次作为重算起点：未结算窗口由首次访问自动补齐，当期未结束不能重算。
+    // 已闭合但没发过奖的窗口也留着——改规则后可能要从那一期起重新核算。
     select.innerHTML = data.periods
-      .map((row) => `<option value="${row.start}" data-closed="${row.closed ? 1 : 0}" data-settled="${row.settled ? 1 : 0}">${escapeHtml(row.label)}${row.closed ? (row.settled ? "（已结算）" : "") : "（未结束）"}</option>`)
+      .filter((row) => row.closed)
+      .map((row) => `<option value="${row.start}">${escapeHtml(row.label)}</option>`)
       .join("");
-    if (data.periods.some((row) => row.start === previous)) select.value = previous;
+    if (data.periods.some((row) => row.start === previous && row.closed)) select.value = previous;
     appState.settlePeriodUnit = unit;
   } catch (error) {
     if (requestId !== settlePeriodRequest) return;
@@ -2471,20 +2475,16 @@ document.getElementById("settle-period").addEventListener("change", syncSettleRu
 document.getElementById("settle-run").addEventListener("click", async () => {
   const unit = document.getElementById("settle-unit");
   const period = document.getElementById("settle-period").selectedOptions[0];
-  const settled = period.dataset.settled === "1";
-  const scope = unit.value === "all" ? "各周期" : `${unit.selectedOptions[0].textContent}「${period.textContent}」起`;
-  const ask = settled
-    ? "该期已结算过，重算会撤销它已入账的奖惩，并连同其后各期按当前记录重算，确定吗？"
-    : `将结算全部孩子${scope}的奖惩，确定吗？`;
-  if (!await requestConfirm(ask, settled ? { title: "重新核算", confirmLabel: "重算" } : { title: "手动结算", confirmLabel: "结算", danger: false })) return;
+  const ask = `将撤销全部孩子${unit.selectedOptions[0].textContent}「${period.textContent}」起已入账的奖惩，并按当前记录重算，确定吗？`;
+  if (!await requestConfirm(ask, { title: "重新核算", confirmLabel: "重算" })) return;
   document.getElementById("settle-run").disabled = true;
   try {
-    const data = await api("/api/settlements/run", { method: "POST", body: JSON.stringify({ unit: unit.value, period: period.value, force: settled }) });
+    const data = await api("/api/settlements/run", { method: "POST", body: JSON.stringify({ unit: unit.value, period: period.value, force: true }) });
     const written = data.settlement;
     appState.data = data;
     render();
     await loadSettlePeriods();
-    showToast(written.entries ? `${settled ? "重算写入" : "已结算"} ${written.entries} 条，共 ${signed(written.points)} 分` : (settled ? "重算后没有奖惩" : "没有待结算的奖惩"));
+    showToast(written.entries ? `重算写入 ${written.entries} 条，共 ${signed(written.points)} 分` : "重算后没有奖惩");
   } catch (error) {
     showToast(error.message);
     syncSettleRun();
