@@ -680,7 +680,11 @@ function flowRows(items, sign, children) {
     const stat = item.children?.[String(child.id)];
     // 这个孩子近 7 天没碰过这个项目就留白，不补 0 让空列和真记录混在一起。
     if (!stat) return "<td></td>";
-    return `<td class="flow-cell"><span>${stat.count} 次</span><strong class="${sign}">${signed(stat.total)}</strong></td>`;
+    // 连续罚跨期判定，落账日不代表它惩罚的那一周；从主数字里拆出单独标注，免得「做得多扣得多」。
+    const streak = stat.streak_total || 0;
+    const window = stat.total - streak;
+    const note = streak ? `<small class="flow-streak" title="连续链结算，按整段判定，不代表本周得失">连续 ${signed(streak)}</small>` : "";
+    return `<td class="flow-cell"><span>${stat.count} 次</span><strong class="${sign}">${signed(window)}</strong>${note}</td>`;
   }).join("")}</tr>`).join("");
 }
 
@@ -769,10 +773,14 @@ function ruleSummary(item, kind, withPoints = false) {
   }
   if (item.streak_bonus) {
     const amount = Number(item.streak_bonus);
-    if (deduct) parts.push(`连续${item.streak_weeks}${UNIT_MULTI_TEXT[item.streak_unit] || "周"}额外-${amount}`);
-    else parts.push(`连续${item.streak_weeks}期达标额外+${amount}`);
+    const streakUnit = UNIT_MULTI_TEXT[item.streak_unit] || "周";
+    if (deduct) parts.push(`连续${item.streak_weeks}${streakUnit}额外-${amount}`);
+    else parts.push(`连续${item.streak_weeks}${streakUnit}达标额外+${amount}`);
   }
-  if (item.streak_penalty) parts.push(`连续${item.streak_penalty_weeks}期未达标额外-${item.streak_penalty}`);
+  if (item.streak_penalty) {
+    const streakUnit = UNIT_MULTI_TEXT[item.streak_unit] || "周";
+    parts.push(`连续${item.streak_penalty_weeks}${streakUnit}未达标额外-${item.streak_penalty}`);
+  }
   if (CAP_PERIOD_TEXT[item.cap_period]) parts.push(`${CAP_PERIOD_TEXT[item.cap_period]}限 ${item.cap_count || 1} 次`);
   if (item.count_days_once) parts.push("同一天多次只算 1 次");
   return parts.join(" · ");
@@ -1178,13 +1186,6 @@ function renderAnalyticsSummary(data) {
   }).join("");
 }
 
-// 期数跟着时间范围走：覆盖 days 天所需的自然窗口数；至少 2 期让表格有对比，封顶避免过宽。
-const PERIOD_DAYS = { day: 1, week: 7, month: 30, quarter: 90 };
-const PERIOD_CAPS = { day: 7, week: 12, month: 12, quarter: 8 };
-function periodsForRange(days, unit) {
-  return Math.max(2, Math.min(Math.ceil(days / (PERIOD_DAYS[unit] || 7)), PERIOD_CAPS[unit] || 12));
-}
-
 function periodHeadText(unit, start) {
   if (unit === "month") return `${Number(start.slice(5, 7))}月`;
   // 八个季度横跨两年，光写季号会重复；带上年的后两位来区分。
@@ -1193,13 +1194,22 @@ function periodHeadText(unit, start) {
   return chartLabelShort(start);
 }
 
+// 结算分是若干笔奖惩的合计，悬浮拆开看来源，免得「做几次」和「扣几分」对不上。
+function payoutTitle(parts) {
+  if (!parts?.length) return "";
+  return parts
+    .map((p) => `${p.date} ${RECORD_SOURCE_LABEL[p.source] || p.source} ${signed(p.amount)}`)
+    .join("；");
+}
+
 // 每个孩子按自己的规则计量，所以量词跟着格子的 measure 走，而不是整行共用一份。
 function periodCellMarkup(cell) {
   if (!cell) return "<td></td>";
   // 窗口可能只罚分而里面一条记录都没有，所以只在确实有完成时才显示计数。
   const done = cell.count || cell.quantity ? (cell.measure === "quantity" ? `${cell.quantity}个` : `${cell.count}次`) : "";
   const coins = cell.coins ? `<em class="${cell.coins > 0 ? "up" : "down"}">${signed(cell.coins)}</em>` : "";
-  const payout = cell.payout ? `<em class="${cell.payout > 0 ? "up" : "down"}">${signed(cell.payout)}</em>` : "";
+  const title = payoutTitle(cell.payout_parts);
+  const payout = cell.payout ? `<em class="${cell.payout > 0 ? "up" : "down"}"${title ? ` title="${escapeHtml(title)}"` : ""}>${signed(cell.payout)}</em>` : "";
   if (!done && !coins && !payout) return "<td></td>";
   return `<td class="period-cell">${[done ? `<span>${done}</span>` : "", coins, payout].filter(Boolean).join("，")}</td>`;
 }
@@ -1227,11 +1237,18 @@ function renderItemPeriods(data = appState.analytics) {
   document.getElementById("miss-head").innerHTML = matrixHead(children);
   document.getElementById("miss-body").innerHTML = misses.map((miss) => {
     const sign = miss.kind === "deduct" ? "−" : "+";
-    return `<tr><th class="period-name"><span class="direction-sign ${sign === "+" ? "up" : "down"}">${sign}</span>${escapeHtml(miss.name)}</th>${miss.cells.map((amount) => amount ? `<td class="period-cell"><em class="down">${signed(amount)}</em></td>` : "<td></td>").join("")}</tr>`;
+    return `<tr><th class="period-name"><span class="direction-sign ${sign === "+" ? "up" : "down"}">${sign}</span>${escapeHtml(miss.name)}</th>${miss.cells.map((amount, index) => {
+      if (!amount) return "<td></td>";
+      const title = payoutTitle(miss.parts?.[index] || []);
+      return `<td class="period-cell"><em class="down"${title ? ` title="${escapeHtml(title)}"` : ""}>${signed(amount)}</em></td>`;
+    }).join("")}</tr>`;
   }).join("");
   const payoutBlock = document.getElementById("period-payouts");
   payoutBlock.classList.toggle("hidden", !misses.length);
-  document.querySelector("[data-period-note]").textContent = `近 ${table.periods.length} ${UNIT_MULTI_TEXT[table.unit]} · `;
+  const shown = table.range || {};
+  const range = shown.start ? `${shown.start}~${shown.end}` : "";
+  const unitText = { day: "天", week: "周", month: "月", quarter: "季", year: "年" }[table.unit] || "周";
+  document.querySelector("[data-period-note]").textContent = range ? `${range} · 按${unitText} · ` : "";
   const empty = !rows.length && !other.count;
   document.getElementById("period-empty").classList.toggle("hidden", !empty);
   document.querySelector(".period-table").closest(".table-scroll").classList.toggle("hidden", empty);
@@ -1359,11 +1376,9 @@ let analyticsRequestId = 0;
 async function loadAnalytics() {
   const requestId = ++analyticsRequestId;
   const days = Number(document.getElementById("analytics-range")?.value || 30);
-  const periods = periodsForRange(days, appState.analyticsUnit);
   const params = new URLSearchParams({
     days: String(days),
     unit: appState.analyticsUnit,
-    periods: String(periods),
   });
   if (appState.data.user.role === "admin" && appState.analyticsScope && appState.analyticsScope !== "all") {
     params.set("account_id", appState.analyticsScope);

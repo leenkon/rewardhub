@@ -1301,6 +1301,73 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual((cell["count"], cell["coins"]), (1, 6))
         self.client.delete(f"/api/items/earn/{item['id']}")
 
+    def test_period_table_reports_penalty_breakdown(self):
+        child = self.create_child()
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "拆解罚分",
+                "points": 1,
+                "icon": "book.svg",
+                "week_target": 4,
+                "week_penalty": 5,
+                "streak_penalty_weeks": 2,
+                "streak_penalty": 7,
+            },
+        ).get_json()
+        self.backdate_rule(item["id"], self.monday(3))
+        # 连续两周未达标：两笔单窗罚加一笔连续罚，格子合计 -17。
+        self.grant(item["id"], weeks_back=2, times=2)
+        self.grant(item["id"], weeks_back=1, times=1)
+        self.settle("week", self.monday(1).isoformat())
+
+        table = self.client.get("/api/analytics?days=30").get_json()["item_periods"]
+        miss = next(row for row in table["misses"] if row["item_id"] == item["id"])
+        position = [row["id"] for row in table["children"]].index(child["id"])
+        parts = miss["parts"][position]
+        self.assertEqual(sum(part["amount"] for part in parts), miss["cells"][position])
+        self.assertEqual(miss["cells"][position], -17)
+        self.assertEqual(
+            sorted(part["source"] for part in parts),
+            ["target_streak_penalty", "weekly_penalty", "weekly_penalty"],
+        )
+        earn_row = next(row for row in table["items"]["earn"] if row["item_id"] == item["id"])
+        self.assertEqual(earn_row["cells"][position]["payout_parts"], parts)
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_earn_streak_uses_its_own_unit_not_the_target_unit(self):
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "目标按天连续按月",
+                "points": 1,
+                "icon": "book.svg",
+                "target_unit": "day",
+                "week_target": 1,
+                "streak_weeks": 2,
+                "streak_bonus": 9,
+                "streak_unit": "month",
+            },
+        ).get_json()
+        # 加分组现在能独立选连续单位，保存后加分链和扣分链都按它数周期。
+        self.assertEqual(item["streak_unit"], "month")
+        self.assertEqual(self.earn_item_row(item["id"])["streak_unit"], "month")
+        invalid = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "非法连续单位",
+                "points": 1,
+                "icon": "book.svg",
+                "streak_weeks": 2,
+                "streak_bonus": 3,
+                "streak_unit": "decade",
+            },
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
     def test_item_rule_copy_takes_the_source_childs_effective_rule(self):
         source = self.create_child(username="kid-source")
         target = self.create_child(username="kid-target")
@@ -2081,9 +2148,7 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertTrue(all(row["closed"] for row in periods[1:]))
         self.assertEqual(self.client.get("/api/settlements/periods?unit=day").status_code, 400)
         self.assertEqual(self.client.get("/api/settlements/periods?unit=decade").status_code, 400)
-        # 「全部周期」没有可命名的窗口，只给一条补结入口，也不会声称某一期已结算。
-        all_periods = self.client.get("/api/settlements/periods?unit=all").get_json()["periods"]
-        self.assertEqual([(row["start"], row["closed"], row["settled"]) for row in all_periods], [("", True, False)])
+        self.assertEqual(self.client.get("/api/settlements/periods?unit=all").status_code, 400)
 
         # 天档随页面结算、没闭合的窗口不能核算、重新核算得先选一期。
         self.assertEqual(self.client.post("/api/settlements/run", json={"unit": "day"}).status_code, 400)
@@ -2149,8 +2214,9 @@ class PointsManagerApiTests(unittest.TestCase):
                 201,
             )
 
-        # 每个窗口都已按自己的记录结算过，所以「全部周期」这一跑只证明没有重复发放。
-        self.assertEqual(self.settle("all")["settlement"]["entries"], 0)
+        # 每个窗口都已按自己的记录结算过，逐档重跑只证明没有重复发放。
+        for unit in ("week", "month"):
+            self.assertEqual(self.settle(unit)["settlement"]["entries"], 0)
         self.assertEqual(
             [(row["week_start"], row["bonus"]) for row in self.settlement_rows(weekly["id"])],
             [(self.monday(1).isoformat(), 3)],
@@ -2189,7 +2255,7 @@ class PointsManagerApiTests(unittest.TestCase):
         self.backdate_rule(item["id"], self.monday(2) + timedelta(days=2))
 
         # 规则定在半途的那一周既不发奖也不罚分，下一整个星期才开始定级。
-        self.settle("all")
+        self.settle("week")
         self.assertEqual(
             [(row["week_start"], row["bonus"], row["penalty"]) for row in self.settlement_rows(item["id"])],
             [(self.monday(1).isoformat(), 3, 0)],
@@ -2269,6 +2335,7 @@ class PointsManagerApiTests(unittest.TestCase):
                 "week_target": 1,
                 "streak_weeks": 3,
                 "streak_bonus": 6,
+                "streak_unit": "day",
             },
         ).get_json()
         self.assertEqual(item["target_unit"], "day")
@@ -2297,6 +2364,7 @@ class PointsManagerApiTests(unittest.TestCase):
                 "week_target": 1,
                 "streak_weeks": 2,
                 "streak_bonus": 4,
+                "streak_unit": "day",
             },
         ).get_json()
         self.backdate_rule(item["id"], date.today() - timedelta(days=5))
@@ -2310,6 +2378,117 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual([row["date"] for row in payouts], [(date.today() - timedelta(days=2)).isoformat()])
         self.assertEqual(payouts[0]["amount"], 4)
         self.assertEqual(len(self.streak_records("target_streak")), 1)
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_streak_window_counts_whole_period_total(self):
+        """一周要求 4 次：整周累计够 4 次就达标，不看分散在哪几天。"""
+        app = self.app_module
+        item = {
+            "item_type": "check",
+            "target_measure": "count",
+            "target_unit": "week",
+            "target_every": 1,
+            "count_days_once": 0,
+        }
+        monday = self.monday(1).isoformat()
+        quota = 4
+        # 只集中一天做了 4 次也达标：整期累计 4 次。
+        concentrated = {monday: [4, 0, 0]}
+        self.assertTrue(app.streak_window_met(item, concentrated, monday, "week", quota))
+        # 分散四天各 1 次同样达标。
+        spread = {
+            (date.fromisoformat(monday) + timedelta(days=i)).isoformat(): [1, 0, 0] for i in range(4)
+        }
+        self.assertTrue(app.streak_window_met(item, spread, monday, "week", quota))
+        # 只做了 3 次不达标。
+        short = {
+            (date.fromisoformat(monday) + timedelta(days=i)).isoformat(): [1, 0, 0] for i in range(3)
+        }
+        self.assertTrue(app.streak_window_met(item, short, monday, "week", quota) is False)
+
+    def test_streak_window_honors_count_days_once(self):
+        """勾了「同一天多次只算 1 次」后，一天刷 4 次仍只算 1 次。"""
+        app = self.app_module
+        item = {
+            "item_type": "check",
+            "target_measure": "count",
+            "target_unit": "week",
+            "target_every": 1,
+            "count_days_once": 1,
+        }
+        monday = self.monday(1).isoformat()
+        quota = 4
+        one_day_four = {monday: [4, 0, 0]}
+        self.assertTrue(app.streak_window_met(item, one_day_four, monday, "week", quota) is False)
+        four_days = {
+            (date.fromisoformat(monday) + timedelta(days=i)).isoformat(): [3, 0, 0] for i in range(4)
+        }
+        self.assertTrue(app.streak_window_met(item, four_days, monday, "week", quota))
+
+    def test_streak_window_other_units_count_whole_period(self):
+        """月/季/年同样按整期累计判定，不按目标单位切碎。"""
+        app = self.app_module
+        item = {
+            "item_type": "check",
+            "target_measure": "count",
+            "target_unit": "day",
+            "target_every": 1,
+            "count_days_once": 0,
+        }
+        today = date.today().isoformat()
+        month_start = self.app_module.period_start("month", today)
+        per_date = {f"{month_start[:8]}{day:02d}": [1, 0, 0] for day in (2, 9, 16, 23)}
+        self.assertTrue(app.streak_window_met(item, per_date, month_start, "month", 4))
+        self.assertTrue(app.streak_window_met(item, per_date, month_start, "month", 5) is False)
+
+    def test_streak_window_same_unit_matches_single_window(self):
+        """同单位时新判定与旧 window_count 完全等价，避免改动既有数据。"""
+        app = self.app_module
+        item = {
+            "item_type": "check",
+            "target_measure": "count",
+            "target_unit": "week",
+            "target_every": 1,
+            "count_days_once": 0,
+        }
+        monday = self.monday(1).isoformat()
+        per_date = {monday: [1, 3, 0]}
+        self.assertEqual(
+            app.streak_window_met(item, per_date, monday, "week", 2),
+            app.window_count(item, per_date, monday) >= 2,
+        )
+
+    def test_force_regrade_clears_cross_unit_streak_records(self):
+        """加分连续链按 streak_unit 落账时，选该档 force 重算要能清掉它的尾巴。"""
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "跨单位连续",
+                "points": 1,
+                "icon": "book.svg",
+                "week_target": 1,
+                "streak_weeks": 2,
+                "streak_bonus": 3,
+                "target_unit": "day",
+                "streak_unit": "week",
+            },
+        ).get_json()
+        self.backdate_rule(item["id"], self.monday(2))
+        # 伪造一条旧口径残留的连续罚，落账日落在 force 选的那一期之后。
+        fake_day = (self.monday(1) + timedelta(days=2)).isoformat()
+        with type(self).connection() as conn:
+            self.app_module.add_settlement_record(
+                conn, int(child["id"]), "残留", -99, "earn", int(item["id"]),
+                "target_streak_penalty", fake_day, self.app_module.now_iso(),
+            )
+        self.settle("week", self.monday(1).isoformat(), force=True)
+        leftovers = [
+            row for row in self.streak_records("target_streak_penalty")
+            if row["item_id"] == item["id"] and row["amount"] == -99
+        ]
+        self.assertEqual(leftovers, [])
         self.client.delete(f"/api/items/earn/{item['id']}")
 
     def test_target_streak_keeps_its_cadence_past_the_lookback(self):
@@ -2506,6 +2685,7 @@ class PointsManagerApiTests(unittest.TestCase):
                 "week_target": 1,
                 "streak_weeks": 2,
                 "streak_bonus": 4,
+                "streak_unit": "day",
             },
         ).get_json()
         self.backdate_rule(earn["id"], date.today() - timedelta(days=4))
@@ -2557,7 +2737,7 @@ class PointsManagerApiTests(unittest.TestCase):
         # 那一期的水位行还在，所以撤销掉的发放不会被下一次结算补发。
         self.assertEqual(self.client.post(f"/api/transactions/{bonuses[0]['id']}/undo").status_code, 200)
         self.assertEqual(len(self.settlement_rows(item["id"])), 1)
-        settled = self.settle("all")
+        settled = self.settle("week")
         self.assertEqual([row for row in settled["records"] if row["source"] == "weekly_bonus"], [])
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -3332,10 +3512,13 @@ class PointsManagerApiTests(unittest.TestCase):
         periods = data["item_periods"]
         self.assertIn("完成作业", [row["name"] for row in periods["items"]["earn"]])
         self.assertEqual(periods["other"], {"count": 1, "gained": 0, "lost": 3})
-        self.assertEqual(len(periods["periods"]), self.app_module.ITEM_PERIOD_COUNT)
+        # 窗口按自然周期裁到时间范围：近 7 天按周只覆盖与它重叠的周，不再多列未来空窗。
+        self.assertEqual(len(periods["periods"]), 2)
+        self.assertLessEqual(periods["periods"][0]["start"], (date.today() - timedelta(days=6)).isoformat())
+        self.assertGreaterEqual(periods["periods"][-1]["end"], date.today().isoformat())
 
         today = date.today().isoformat()
-        daily = self.client.get("/api/analytics?days=7&unit=day&periods=3").get_json()["item_periods"]
+        daily = self.client.get("/api/analytics?days=7&unit=day").get_json()["item_periods"]
         self.assertEqual(daily["unit"], "day")
         self.assertEqual(daily["periods"][-1]["label"], today)
         rows = [item for item in daily["items"]["earn"] if item["name"] == "完成作业"]
@@ -3349,7 +3532,7 @@ class PointsManagerApiTests(unittest.TestCase):
             [("count", 1, 10), ("count", 1, 10)],
         )
         self.assertEqual(self.client.get("/api/analytics?days=7&unit=hour").status_code, 400)
-        self.assertEqual(self.client.get("/api/analytics?days=7&periods=0").status_code, 400)
+        self.assertEqual(self.client.get("/api/analytics?days=0").status_code, 400)
 
         scoped = self.client.get(f"/api/analytics?days=7&account_id={first['id']}").get_json()
         self.assertEqual(scoped["summary"]["gained"], 10)
@@ -3641,8 +3824,30 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual(flow["net"], 8)
         self.assertEqual([row["name"] for row in flow["gained_items"]], ["整理房间"])
         self.assertEqual([row["name"] for row in flow["lost_items"]], ["迟到"])
-        self.assertEqual(flow["gained_items"][0]["children"][str(child["id"])], {"count": 1, "total": 12})
-        self.assertEqual(flow["lost_items"][0]["children"][str(child["id"])], {"count": 1, "total": -4})
+        gained_child = flow["gained_items"][0]["children"][str(child["id"])]
+        lost_child = flow["lost_items"][0]["children"][str(child["id"])]
+        self.assertEqual((gained_child["count"], gained_child["total"], gained_child["streak_total"]), (1, 12, 0))
+        self.assertEqual((lost_child["count"], lost_child["total"], lost_child["streak_total"]), (1, -4, 0))
+
+    def test_recent_flow_splits_streak_penalty_from_window_loss(self):
+        # 连续罚跨期判定，落账在近 7 天里但惩罚的是更早的整段；首页要能把它单独标出来。
+        child = self.create_child()
+        item = self.create_item("earn", "阅读", 1)
+        today = date.today().isoformat()
+        with type(self).connection() as conn:
+            self.app_module.add_settlement_record(
+                conn, child["id"], "阅读 2/4", -5, "earn", item, "weekly_penalty", today, "2026-01-01T23:59:00"
+            )
+            self.app_module.add_settlement_record(
+                conn, child["id"], "阅读 连续 2 期", -20, "earn", item,
+                "target_streak_penalty", today, "2026-01-01T23:59:00"
+            )
+        flow = self.state()["recent_flow"]
+        row = next(row for row in flow["lost_items"] if row["name"] == "阅读")
+        stat = row["children"][str(child["id"])]
+        # 总账仍含连续罚（净分口径不变），但分项把它单独拆出，供格子只显示当窗失分。
+        self.assertEqual((stat["count"], stat["total"], stat["streak_total"]), (2, -25, -20))
+        self.assertEqual(flow["lost_total"], 25)
 
     def test_recent_flow_columns_follow_the_viewer(self):
         first = self.create_child(username="kid-flow-a", display_name="甲")

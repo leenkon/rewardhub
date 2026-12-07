@@ -52,7 +52,7 @@ def generated_secret_key() -> str:
 # Compose 转发的是 "${SECRET_KEY:-}"，所以未设置时传来的是空串，而不是根本没有这个变量。
 SECRET_KEY = os.getenv("SECRET_KEY") or generated_secret_key()
 PASSWORD_ITERATIONS = 240_000
-APP_VERSION = "0.8.34"
+APP_VERSION = "0.8.38"
 CHILD_AVATARS = {"boy", "girl"}
 ADULT_AVATARS = {"adult-male", "adult-female"}
 
@@ -160,8 +160,6 @@ RECENT_WINDOW_DAYS = 7
 # 首页只留家庭里最活跃的几行，项目多了不把总览撑成一张长表。
 RECENT_FLOW_ROWS = 5
 ITEM_PERIOD_UNIT = "week"
-ITEM_PERIOD_COUNT = 8
-ITEM_PERIOD_MAX = 31
 TARGET_SHEET_UNITS = ("week", "month", "quarter")
 TARGET_SHEET_MAX_CHILDREN = 12
 TARGET_SHEET_MAX_ROWS = 60
@@ -176,7 +174,6 @@ RULE_UNITS = ("day", "week", "month", "quarter", "year")
 RULE_UNIT_SHORT_TEXT = {"day": "天", "week": "周", "month": "月", "quarter": "季", "year": "年"}
 AUTO_SETTLE_UNITS = RULE_UNITS  # 首次访问自动补齐所有已闭合窗口，不依赖窗口关闭后还有没有新记录
 MANUAL_SETTLE_UNITS = tuple(unit for unit in RULE_UNITS if unit != "day")
-SETTLE_UNIT_ALL = "all"
 TARGET_MEASURES = ("count", "quantity")
 # 比一个单位更长的窗口都从这个固定的周一起算，于是所有账号的窗口边界一致。
 WINDOW_EPOCH = date(2000, 1, 3)
@@ -1019,15 +1016,15 @@ def unit_choice_text(units: tuple[str, ...]) -> str:
 
 
 def streak_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
-    """streak_weeks 对扣分按 streak_unit 数周期，对加分却数目标窗口，所以按天的规则复用这个「周」命名的列。"""
+    """加扣两向的连续链都按 streak_unit 数自然周期，与目标窗口单位互不影响。"""
     bonus = non_negative_int(payload.get("streak_bonus"), "连续扣分分值" if kind == "deduct" else "连续达标分值")
     periods = non_negative_int(payload.get("streak_weeks"), "连续期数")
     if bonus and periods <= 0:
         raise ValueError("连续奖惩需要大于 0 的连续期数")
+    unit = str(payload.get("streak_unit") or "week").strip().lower()
+    if unit not in RULE_UNITS:
+        raise ValueError(f"连续周期只能选{unit_choice_text(RULE_UNITS)}")
     if kind == "deduct":
-        unit = str(payload.get("streak_unit") or "week").strip().lower()
-        if unit not in RULE_UNITS:
-            raise ValueError(f"连续周期只能选{unit_choice_text(RULE_UNITS)}")
         return {"streak_weeks": periods, "streak_bonus": bonus, "streak_unit": unit}
     penalty = non_negative_int(payload.get("streak_penalty"), "连续未达标分值")
     penalty_periods = non_negative_int(payload.get("streak_penalty_weeks"), "连续未达标期数")
@@ -1038,7 +1035,7 @@ def streak_rule_payload(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     return {
         "streak_weeks": periods,
         "streak_bonus": bonus,
-        "streak_unit": "week",
+        "streak_unit": unit,
         "streak_penalty_weeks": penalty_periods,
         "streak_penalty": penalty,
     }
@@ -1710,6 +1707,19 @@ def window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[in
     return completion_count(item, dates_within(per_date, start, period_shift(unit, every, start, 1)))
 
 
+def streak_window_met(
+    item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]], start: str, streak_unit: str, quota: int
+) -> bool:
+    """连续期达标：整期累计完成量够 quota 就算达标，不要求每天/每窗口都达标。
+
+    计数口径全交给 completion_count()，它按 count_days_once 决定同一天多次算几次、
+    按数量/时限口径决定计什么。旧实现按目标单位切窗口、只判起点那一个窗口，
+    目标=天而连续=周时周一达标就算整周达标，是错的。
+    """
+    end = period_shift(streak_unit, 1, start, 1)
+    return completion_count(item, dates_within(per_date, start, end)) >= quota
+
+
 def deduct_completion_dates(conn: sqlite3.Connection, account_id: int, since_date: str) -> dict[int, set[str]]:
     """每个孩子给每个扣分项目打分的日期，所以连续链只需要知道每一期有没有出现。"""
     rows = conn.execute(
@@ -1992,9 +2002,21 @@ def regrade_windows(conn: sqlite3.Connection, account_ids: list[int], unit: str,
         account_id = int(raw_account_id)
         # 每个孩子只重算他自己的规则在这个单位下会结算的项目，覆盖行一起算。
         item_ids: dict[str, list[int]] = {"earn": [], "deduct": []}
+        cross_unit_streaks: list[int] = []
         for kind, item in rule_items(conn, account_id):
-            if item_target(item)[0] == unit:
-                item_ids[kind].append(int(item["id"]))
+            item_id = int(item["id"])
+            item_unit = item_target(item)[0]
+            if item_unit == unit:
+                if item_id not in item_ids[kind]:
+                    item_ids[kind].append(item_id)
+                continue
+            # 加分连续链按 streak_unit 落账。目标单位与选中档位不同时，目标窗口族
+            # 不该被这一档清掉，但连续链要能被同一档重算，所以单独记下来。
+            if kind == "earn" and (item["streak_unit"] or "week") == unit and (
+                (int(item["streak_weeks"] or 0) and int(item["streak_bonus"] or 0))
+                or (int(item["streak_penalty_weeks"] or 0) and int(item["streak_penalty"] or 0))
+            ):
+                cross_unit_streaks.append(item_id)
         for item in streak_rule_items(conn, account_id):
             item_id = int(item["id"])
             if item["streak_unit"] == unit and item_id not in item_ids["deduct"]:
@@ -2002,6 +2024,9 @@ def regrade_windows(conn: sqlite3.Connection, account_ids: list[int], unit: str,
         for kind, ids in item_ids.items():
             for item_id in ids:
                 resettle_item_windows(conn, account_id, kind, item_id, since, unit)
+        # 跨单位连续链用全族口径重算：按 unit 定位清不到目标族，交给 regrade_after_log。
+        for item_id in cross_unit_streaks:
+            regrade_after_log(conn, account_id, "earn", item_id, since)
 
 
 def settle_target_window(
@@ -2089,7 +2114,9 @@ def settle_earn_streak(
         (int(item["streak_penalty_weeks"] or 0), -int(item["streak_penalty"] or 0), TARGET_STREAK_PENALTY_SOURCE),
     )
     item_id = int(item["id"])
-    unit, every = item_target(item)
+    # 连续链按自己的 streak_unit 数，和扣分连续一致；改动目标周期不会挪动已设好的连续相位。
+    unit = item["streak_unit"] or "week"
+    every = 1
     # 就算只发尾巴那一段，段数也要按整条链来数，所以这个过滤条件要落在写入上。
     write_from = period_start(unit, write_from, every) if write_from else ""
     quota = int(item["week_target"])
@@ -2099,7 +2126,8 @@ def settle_earn_streak(
         on_target = amount > 0
         run = 0
         for start in windows:
-            run = run + 1 if (window_count(item, per_date, start) >= quota) == on_target else 0
+            met = streak_window_met(item, per_date, start, unit, quota)
+            run = run + 1 if met == on_target else 0
             if not run or run % target or start < write_from:
                 continue
             settle_date = period_end(unit, start, every)
@@ -2146,6 +2174,7 @@ def settle_target_rules(
                 (int(item["streak_weeks"] or 0) and int(item["streak_bonus"] or 0))
                 or (int(item["streak_penalty_weeks"] or 0) and int(item["streak_penalty"] or 0))
             )
+            streak_unit = item["streak_unit"] or "week"
             plans.append(
                 (
                     kind,
@@ -2155,7 +2184,8 @@ def settle_target_rules(
                     period_start(unit, today, every),
                     item_window_floor(item, today),
                     period_start(unit, only_from, every) if only_from else "",
-                    streak_origin(unit, every, today, item["rule_set_at"]) if has_streak else "",
+                    streak_origin(streak_unit, 1, today, item["rule_set_at"]) if has_streak else "",
+                    streak_unit,
                 )
             )
         if not plans:
@@ -2164,7 +2194,7 @@ def settle_target_rules(
         since = min([plan[5] for plan in plans] + [plan[7] for plan in plans if plan[7]])
         counts = {kind: completion_counts(conn, account_id, kind, since) for kind in kinds}
         blocked = {kind: excluded_item_ids(conn, kind, account_id) for kind in kinds}
-        for kind, item, unit, every, current, floor, from_start, origin in plans:
+        for kind, item, unit, every, current, floor, from_start, origin, streak_unit in plans:
             item_id = int(item["id"])
             per_date = counts[kind].get(item_id) or {}
             # 孩子从没记录过的项目，既没有可奖励的也没有可罚的。
@@ -2182,7 +2212,7 @@ def settle_target_rules(
                     settle_target_window(conn, account_id, kind, item, per_date, start, timestamp)
             if origin:
                 # 相位从规则起点数，写入却不早于首条记录：首条之前的空窗没有记录，不能算未达标。
-                streak_windows = list(period_range(unit, origin, current, every))
+                streak_windows = list(period_range(streak_unit, origin, period_start(streak_unit, today), 1))
                 settle_earn_streak(
                     conn, account_id, item, per_date, streak_windows, timestamp, max(write_from, floor, first)
                 )
@@ -2395,14 +2425,20 @@ def flow_groups(conn: sqlite3.Connection, account_ids: list[int], start_date: st
         label = record_label(row, item_names)
         entry = entries.setdefault(
             (group, label, sign),
-            {"name": label, "total": 0, "count": 0, "children": {}},
+            {"name": label, "total": 0, "count": 0, "streak_count": 0, "streak_total": 0, "children": {}},
         )
         entry["total"] += abs(amount)
         entry["count"] += 1
         child_key = str(int(row["account_id"]))
-        child_stat = entry["children"].setdefault(child_key, {"count": 0, "total": 0})
+        child_stat = entry["children"].setdefault(child_key, {"count": 0, "total": 0, "streak_count": 0, "streak_total": 0})
         child_stat["count"] += 1
         child_stat["total"] += amount
+        # 连续罚跨期判定，落账日不等于它惩罚的那一周；单独记一笔，让单周视图能把它标出来。
+        if row["source"] in STREAK_SOURCES:
+            entry["streak_count"] += 1
+            entry["streak_total"] += abs(amount)
+            child_stat["streak_count"] += 1
+            child_stat["streak_total"] += amount
     buckets: dict[str, list[dict[str, Any]]] = {"earn": [], "deduct": [], "reward": [], "other": []}
     gained: list[dict[str, Any]] = []
     lost: list[dict[str, Any]] = []
@@ -2416,19 +2452,21 @@ def flow_groups(conn: sqlite3.Connection, account_ids: list[int], start_date: st
     return {"projects": buckets, "gained": gained, "lost": lost}
 
 
-def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: str, period_count: int) -> dict[str, Any]:
-    """近 N 个窗口里，每个加/扣分项目一行、每个孩子一列：完成量与积分都按窗口合计。"""
-    current = period_start(unit, current_date())
-    first = period_shift(unit, 1, current, 1 - period_count)
+def item_period_stats(
+    conn: sqlite3.Connection, account_ids: list[int], unit: str, start_date: str, end_date: str
+) -> dict[str, Any]:
+    """与时间范围重叠的自然窗口：每个加/扣分项目一行、每个孩子一列。"""
+    first = period_start(unit, start_date)
     periods = [
         {"start": start, "end": period_end(unit, start), "label": period_label(unit, start)}
-        for start in period_range(unit, first, period_shift(unit, 1, current, 1))
+        for start in period_range(unit, first, period_shift(unit, 1, period_start(unit, end_date), 1))
     ]
     other: dict[str, int] = {"count": 0, "gained": 0, "lost": 0}
     children = scope_children(conn, account_ids)
     result: dict[str, Any] = {
         "unit": unit,
         "periods": periods,
+        "range": {"start": start_date, "end": end_date},
         "children": children,
         "items": {"earn": [], "deduct": []},
         "other": other,
@@ -2484,6 +2522,7 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
                 "quantity": 0,
                 "coins": 0,
                 "payout": 0,
+                "payout_parts": [],
             }
         return entry
 
@@ -2505,7 +2544,7 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
     miss_rows: dict[tuple[str, int], dict[str, Any]] = {}
     for row in conn.execute(
         f"""
-        SELECT account_id, item_kind, item_id, title, date, amount FROM records
+        SELECT account_id, item_kind, item_id, title, source, date, amount FROM records
         WHERE {where} AND item_kind IN ('earn', 'deduct') AND item_id IS NOT NULL AND {SETTLEMENT_SOURCE_PREDICATE}
         ORDER BY date, id
         """,
@@ -2514,16 +2553,27 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
         entry = cell_for(row["item_kind"], row)
         amount = int(row["amount"])
         entry["payout"] += amount
+        # 悬浮说明按逐笔来源拆开，和格子里那个合计数对得上。
+        part = {"source": row["source"], "date": str(row["date"])[:10], "amount": amount}
+        entry["payout_parts"].append(part)
         if amount < 0:
             kind = row["item_kind"]
             item_id = int(row["item_id"])
             miss = miss_rows.setdefault(
                 (kind, item_id),
-                {"kind": kind, "item_id": item_id, "name": entry["name"], "cells": [0] * len(children), "total": 0},
+                {
+                    "kind": kind,
+                    "item_id": item_id,
+                    "name": entry["name"],
+                    "cells": [0] * len(children),
+                    "parts": [[] for _ in children],
+                    "total": 0,
+                },
             )
             position = column_of.get(int(row["account_id"]))
             if position is not None:
                 miss["cells"][position] += amount
+                miss["parts"][position].append(part)
             miss["total"] += amount
     result["misses"] = sorted(miss_rows.values(), key=lambda miss: (-abs(miss["total"]), miss["name"]))
     # 完成量与 completion_count() 同口径：时限/时长只数达标，日一次则再折成天数。
@@ -2565,7 +2615,7 @@ def item_period_stats(conn: sqlite3.Connection, account_ids: list[int], unit: st
                     "total": {"count": 0, "quantity": 0, "coins": 0, "payout": 0},
                 }
             row["cells"][position] = {
-                key: entry[key] for key in ("measure", "count", "quantity", "coins", "payout")
+                key: entry[key] for key in ("measure", "count", "quantity", "coins", "payout", "payout_parts")
             }
             for key in row["total"]:
                 row["total"][key] += entry[key]
@@ -2600,7 +2650,7 @@ def recent_flow_payload(conn: sqlite3.Connection, account_ids: list[int]) -> dic
     }
 
 
-def analytics_payload(conn: sqlite3.Connection, account_ids: list[int], days: int, unit: str, period_count: int) -> dict[str, Any]:
+def analytics_payload(conn: sqlite3.Connection, account_ids: list[int], days: int, unit: str) -> dict[str, Any]:
     today = date.fromisoformat(current_date())
     dates = [(today - timedelta(days=days - 1 - index)).isoformat() for index in range(days)]
     start_date = dates[0]
@@ -2653,7 +2703,7 @@ def analytics_payload(conn: sqlite3.Connection, account_ids: list[int], days: in
         "series": series,
         "aggregate": aggregate,
         "projects": flows["projects"],
-        "item_periods": item_period_stats(conn, account_ids, unit, period_count),
+        "item_periods": item_period_stats(conn, account_ids, unit, start_date, current_date()),
         "comparison": comparison,
         "summary": {
             "gained": sum(aggregate["gained"]),
@@ -4455,7 +4505,6 @@ def get_analytics():
         unit = str(request.args.get("unit") or ITEM_PERIOD_UNIT).strip().lower()
         if unit not in RULE_UNITS:
             raise ValueError(f"统计周期只能选{unit_choice_text(RULE_UNITS)}")
-        period_count = min(positive_int(request.args.get("periods") or ITEM_PERIOD_COUNT, "统计期数"), ITEM_PERIOD_MAX)
     except ValueError as exc:
         return api_error(str(exc))
     days = min(days, ANALYTICS_MAX_DAYS)
@@ -4472,7 +4521,7 @@ def get_analytics():
             account_ids = [int(scoped["id"])]
         else:
             account_ids = child_account_ids(conn)
-        return jsonify(analytics_payload(conn, account_ids, days, unit, period_count))
+        return jsonify(analytics_payload(conn, account_ids, days, unit))
 
 
 @app.get("/api/monthly-stats")
@@ -4547,14 +4596,10 @@ def target_sheet_status():
 @app.get("/api/settlements/periods")
 @require_admin
 def list_settlement_periods():
-    """手动结算栏针对某个单位列出的期次；最新那一期还没结束，不能判定。"""
+    """重新核算栏针对某个单位列出的期次；最新那一期还没结束，不能判定。"""
     unit = str(request.args.get("unit") or "").strip().lower()
-    if unit == SETTLE_UNIT_ALL:
-        # 补结会横跨所有单位里未认领的窗口，所以它没有单一期次可以命名，也不能显示为已结算。
-        periods = [{"start": "", "end": current_date(), "label": "所有未结算期次", "closed": True, "settled": False}]
-        return jsonify({"unit": unit, "periods": periods})
     if unit not in MANUAL_SETTLE_UNITS:
-        return api_error(f"结算周期只能选{unit_choice_text(MANUAL_SETTLE_UNITS)}或全部周期")
+        return api_error(f"结算周期只能选{unit_choice_text(MANUAL_SETTLE_UNITS)}")
     with connection() as conn:
         settled = settled_window_starts(conn, unit)
     return jsonify({"unit": unit, "periods": settlement_periods(unit, current_date(), settled)})
@@ -4566,14 +4611,12 @@ def run_settlement():
     """按需判定某个期次单位的窗口；force 先删后写，所以报净变化而不是新插入的行数。"""
     payload = request.get_json(silent=True) or {}
     unit = str(payload.get("unit") or "").strip().lower()
-    if unit != SETTLE_UNIT_ALL and unit not in MANUAL_SETTLE_UNITS:
-        return api_error(f"结算周期只能选{unit_choice_text(MANUAL_SETTLE_UNITS)}或全部周期")
+    if unit not in MANUAL_SETTLE_UNITS:
+        return api_error(f"结算周期只能选{unit_choice_text(MANUAL_SETTLE_UNITS)}")
     period = str(payload.get("period") or "").strip()[:10]
     force = bool(payload.get("force"))
     if force and not period:
         return api_error("强制重算需要指定期次")
-    if unit == SETTLE_UNIT_ALL and period:
-        return api_error("全部周期只补结未结算期次，重算请逐档选择")
     if period:
         try:
             date.fromisoformat(period)
@@ -4581,7 +4624,7 @@ def run_settlement():
             return api_error("结算期次日期无效")
         if period_end(unit, period_start(unit, period)) >= current_date():
             return api_error(f"{period_label(unit, period_start(unit, period))}尚未结束，不能结算")
-    units = RULE_UNITS if unit == SETTLE_UNIT_ALL else (unit,)
+    units = (unit,)
     # 结算账的条数与总分：force 是先删后写，新行数不代表账上净变化。
     source_placeholders = ", ".join("?" * len(AUTO_SETTLEMENT_SOURCES))
 
