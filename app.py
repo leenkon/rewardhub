@@ -52,7 +52,7 @@ def generated_secret_key() -> str:
 # Compose 转发的是 "${SECRET_KEY:-}"，所以未设置时传来的是空串，而不是根本没有这个变量。
 SECRET_KEY = os.getenv("SECRET_KEY") or generated_secret_key()
 PASSWORD_ITERATIONS = 240_000
-APP_VERSION = "0.8.38"
+APP_VERSION = "0.8.43"
 CHILD_AVATARS = {"boy", "girl"}
 ADULT_AVATARS = {"adult-male", "adult-female"}
 
@@ -1707,17 +1707,77 @@ def window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[in
     return completion_count(item, dates_within(per_date, start, period_shift(unit, every, start, 1)))
 
 
+def quantity_window_totals(
+    item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]]
+) -> tuple[int, dict[str, int]] | None:
+    """数量项目按目标窗口汇总原始数量；非数量或无目标返回 None。"""
+    if not is_quantity(item):
+        return None
+    quota = int(item["week_target"] or 0)
+    if quota <= 0:
+        return None
+    unit, every = item_target(item)
+    windows: dict[str, int] = {}
+    for day, tally in per_date.items():
+        start = period_start(unit, day, every)
+        windows[start] = windows.get(start, 0) + int(tally[1])
+    return quota, windows
+
+
+def met_window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]]) -> int:
+    """数量展示：每个目标窗口够 week_target 算 1 个达标窗口，超做只发奖励不折算天数。
+
+    一天做 5 个（目标 2）只算 1 天、连做三天各 4 个算 3 天。只给统计表格和目标表格子用；
+    结算奖励、达标判定、连续链仍走 completion_count 的原始数量，封顶会让超额奖励归零。
+    """
+    totals = quantity_window_totals(item, per_date)
+    if totals is None:
+        return completion_count(item, per_date)
+    quota, windows = totals
+    return sum(1 for value in windows.values() if value >= quota)
+
+
+def display_completion_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]]) -> int:
+    """角标专用：当前窗口数量封顶到 week_target，分子分母同为数量口径。
+
+    达标窗口数会显示成「1/2」这种分子分母不同义的角标；统计表格走 met_window_count()。
+    """
+    totals = quantity_window_totals(item, per_date)
+    if totals is None:
+        return completion_count(item, per_date)
+    quota, windows = totals
+    return sum(min(value, quota) for value in windows.values())
+
+
 def streak_window_met(
     item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]], start: str, streak_unit: str, quota: int
 ) -> bool:
     """连续期达标：整期累计完成量够 quota 就算达标，不要求每天/每窗口都达标。
 
     计数口径全交给 completion_count()，它按 count_days_once 决定同一天多次算几次、
-    按数量/时限口径决定计什么。旧实现按目标单位切窗口、只判起点那一个窗口，
-    目标=天而连续=周时周一达标就算整周达标，是错的。
+    按数量/时限口径决定计什么。quota 是整期的达标线，由 streak_period_target() 按
+    连续期覆盖的目标窗口数给出——调用方负责放大，这里只做累计比较。
     """
     end = period_shift(streak_unit, 1, start, 1)
     return completion_count(item, dates_within(per_date, start, end)) >= quota
+
+
+def streak_period_target(
+    item: sqlite3.Row | dict[str, Any], start: str, streak_unit: str, base_quota: int
+) -> int:
+    """连续期的达标线 = 单窗目标 × 该期覆盖的目标窗口数；同单位时因子恰为 1。
+
+    单窗奖惩按 target_unit 逐个窗口判达标，连续链按 streak_unit 整期累计。两者要对齐，
+    跨单位时就得放大：目标每天 2 次、连续按周时，整周目标是 14 次而不是 2 次，否则
+    整周只做 2 次就算「连续达标」，和单窗其余六天各罚一次直接矛盾。
+    """
+    target_unit, every = item_target(item)
+    if (target_unit, every) == (streak_unit, 1):
+        return base_quota
+    end = period_shift(streak_unit, 1, start, 1)
+    first = period_start(target_unit, start, every)
+    windows = sum(1 for _ in period_range(target_unit, first, end, every))
+    return base_quota * max(1, windows)
 
 
 def deduct_completion_dates(conn: sqlite3.Connection, account_id: int, since_date: str) -> dict[int, set[str]]:
@@ -1805,7 +1865,8 @@ def attach_target_stats(
         measure = 1 if is_quantity(item) else 0
         # 角标是当日录入次数，周进度才是达标次数，两者口径不同；补录可指定过去某天，所以逐日都留。
         item["day_counts"] = {day: tally[measure] for day, tally in per_date.items()}
-        item["week_count"] = completion_count(item, dates_within(per_date, start, until))
+        # 进度只展示到目标为止，超做的量算奖励不算进度；结算判定仍用原始数量。
+        item["week_count"] = display_completion_count(item, dates_within(per_date, start, until))
 
 
 def target_rule_active(item: dict[str, Any], kind: str) -> bool:
@@ -2119,6 +2180,9 @@ def settle_earn_streak(
     every = 1
     # 就算只发尾巴那一段，段数也要按整条链来数，所以这个过滤条件要落在写入上。
     write_from = period_start(unit, write_from, every) if write_from else ""
+    # 首条记录之前的空窗没有记录，既不算达标也不算未达标，不能进连续链计数——
+    # 否则规则锚得越早就越容易被凭空罚，和扣分连续链对空窗归零的口径也不一致。
+    judge_from = period_start(unit, min(per_date), every) if per_date else ""
     quota = int(item["week_target"])
     for target, amount, source in chains:
         if not target or not amount:
@@ -2126,7 +2190,10 @@ def settle_earn_streak(
         on_target = amount > 0
         run = 0
         for start in windows:
-            met = streak_window_met(item, per_date, start, unit, quota)
+            if judge_from and start < judge_from:
+                continue
+            period_quota = streak_period_target(item, start, unit, quota)
+            met = streak_window_met(item, per_date, start, unit, period_quota)
             run = run + 1 if met == on_target else 0
             if not run or run % target or start < write_from:
                 continue
@@ -2484,7 +2551,8 @@ def item_period_stats(
         items_of[kind] = [
             dict(row)
             for row in conn.execute(
-                f"SELECT id, name, item_type, {measure}, count_days_once FROM {SCORING_TABLE} WHERE direction = ?",
+                f"SELECT id, name, item_type, {measure}, count_days_once, week_target, target_unit, target_every "
+                f"FROM {SCORING_TABLE} WHERE direction = ?",
                 (kind,),
             ).fetchall()
         ]
@@ -2514,6 +2582,7 @@ def item_period_stats(
                 "name": item["name"] if item else str(row["title"]),
                 "item_type": item_type_of(item) if item else "check",
                 "measure": "quantity" if item and str(item["target_measure"] or "count") == "quantity" else "count",
+                "measure_unit": item_target(item)[0] if item else "week",
                 "days_once": int(item["count_days_once"] or 0) if item else 0,
                 "days": set(),
                 "on_time_days": set(),
@@ -2523,6 +2592,8 @@ def item_period_stats(
                 "coins": 0,
                 "payout": 0,
                 "payout_parts": [],
+                "_item": item,
+                "_quantity_by_day": {},
             }
         return entry
 
@@ -2537,8 +2608,17 @@ def item_period_stats(
             if row["on_time"]:
                 entry["on_time_count"] += 1
                 entry["on_time_days"].add(str(row["date"])[:10])
-            entry["quantity"] += int(row["quantity"] or 0)
+            day = str(row["date"])[:10]
+            entry["_quantity_by_day"][day] = entry["_quantity_by_day"].get(day, 0) + int(row["quantity"] or 0)
             entry["coins"] += int(row["amount"])
+    # 数量口径的展示按达标窗口数：每天够目标算 1 天，超额只发奖励不算多一天。结算判定仍用原始量。
+    for entry in entries.values():
+        if entry["_item"]:
+            entry["quantity"] = met_window_count(entry["_item"], {
+                day: [0, qty, 0] for day, qty in entry["_quantity_by_day"].items()
+            })
+        entry.pop("_item", None)
+        entry.pop("_quantity_by_day", None)
     # 结算记录挂在同一个项目上，所以它们的积分单独累计，不掺进完成所得里。
     # 负分按项目×孩子并进格子，不逐笔列；奖励只计入表格。
     miss_rows: dict[tuple[str, int], dict[str, Any]] = {}
@@ -2615,7 +2695,7 @@ def item_period_stats(
                     "total": {"count": 0, "quantity": 0, "coins": 0, "payout": 0},
                 }
             row["cells"][position] = {
-                key: entry[key] for key in ("measure", "count", "quantity", "coins", "payout", "payout_parts")
+                key: entry[key] for key in ("measure", "measure_unit", "count", "quantity", "coins", "payout", "payout_parts")
             }
             for key in row["total"]:
                 row["total"][key] += entry[key]
@@ -4568,7 +4648,8 @@ def export_target_sheet():
 @app.post("/api/targets/status")
 @require_admin
 def target_sheet_status():
-    """按目标表当前切好的格子回每格的完成量：日历怎么分格归渲染它的页面，计量口径仍然只有 completion_count() 一份。"""
+    """按目标表当前切好的格子回每格的完成量：日历怎么分格归渲染它的页面，计量口径只有 completion_count()。
+    数量任务展示封顶到目标，结算判定仍用原始量。"""
     try:
         data = target_status_request(request.get_json(silent=True) or {})
     except ValueError as exc:
@@ -4586,7 +4667,7 @@ def target_sheet_status():
                 item = effective_item(conn, kind, row, account_id, overrides)
                 per_date = tallies[kind].get(item_id, {})
                 per_child[f"{kind}:{item_id}"] = [
-                    completion_count(item, dates_within(per_date, start, until)) for start, until in data["columns"]
+                    display_completion_count(item, dates_within(per_date, start, until)) for start, until in data["columns"]
                 ]
             if per_child:
                 cells[str(account_id)] = per_child

@@ -1186,14 +1186,6 @@ function renderAnalyticsSummary(data) {
   }).join("");
 }
 
-function periodHeadText(unit, start) {
-  if (unit === "month") return `${Number(start.slice(5, 7))}月`;
-  // 八个季度横跨两年，光写季号会重复；带上年的后两位来区分。
-  if (unit === "quarter") return `${start.slice(2, 4)}年${(Number(start.slice(5, 7)) - 1) / 3 + 1}季`;
-  if (unit === "year") return `${Number(start.slice(0, 4))}年`;
-  return chartLabelShort(start);
-}
-
 // 结算分是若干笔奖惩的合计，悬浮拆开看来源，免得「做几次」和「扣几分」对不上。
 function payoutTitle(parts) {
   if (!parts?.length) return "";
@@ -1205,8 +1197,9 @@ function payoutTitle(parts) {
 // 每个孩子按自己的规则计量，所以量词跟着格子的 measure 走，而不是整行共用一份。
 function periodCellMarkup(cell) {
   if (!cell) return "<td></td>";
-  // 窗口可能只罚分而里面一条记录都没有，所以只在确实有完成时才显示计数。
-  const done = cell.count || cell.quantity ? (cell.measure === "quantity" ? `${cell.quantity}个` : `${cell.count}次`) : "";
+  // 数量项目显示的是达标窗口数（一天做再多只算 1 天），量词跟着项目目标周期走。
+  const qtyUnit = { day: "天", week: "周", month: "月", quarter: "季", year: "年" }[cell.measure_unit] || "天";
+  const done = cell.count || cell.quantity ? (cell.measure === "quantity" ? `${cell.quantity}${qtyUnit}` : `${cell.count}次`) : "";
   const coins = cell.coins ? `<em class="${cell.coins > 0 ? "up" : "down"}">${signed(cell.coins)}</em>` : "";
   const title = payoutTitle(cell.payout_parts);
   const payout = cell.payout ? `<em class="${cell.payout > 0 ? "up" : "down"}"${title ? ` title="${escapeHtml(title)}"` : ""}>${signed(cell.payout)}</em>` : "";

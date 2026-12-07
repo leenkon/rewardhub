@@ -1277,9 +1277,10 @@ class PointsManagerApiTests(unittest.TestCase):
             (cells[plain["id"]]["measure"], cells[plain["id"]]["count"], cells[plain["id"]]["quantity"], cells[plain["id"]]["coins"]),
             ("count", 1, 0, 3),
         )
+        # 数量口径的展示封顶到目标（week_target=1），录入 4 个也只显示 1，超额只算奖励。
         self.assertEqual(
             (cells[target["id"]]["measure"], cells[target["id"]]["count"], cells[target["id"]]["quantity"], cells[target["id"]]["coins"]),
-            ("quantity", 1, 4, 0),
+            ("quantity", 1, 1, 0),
         )
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -2458,6 +2459,41 @@ class PointsManagerApiTests(unittest.TestCase):
             app.window_count(item, per_date, monday) >= 2,
         )
 
+    def test_streak_period_target_scales_with_covered_windows(self):
+        """连续期达标线按覆盖的目标窗口数放大：天目标周连续 ×7，同单位 ×1。"""
+        app = self.app_module
+        monday = self.monday(1)
+        daily = {"target_unit": "day", "target_every": 1}
+        weekly = {"target_unit": "week", "target_every": 1}
+        # 同单位：一周只有一个周窗口，达标线不变。
+        self.assertEqual(app.streak_period_target(weekly, monday.isoformat(), "week", 4), 4)
+        # 目标按天、连续按周：一周覆盖 7 个天窗口。
+        self.assertEqual(app.streak_period_target(daily, monday.isoformat(), "week", 2), 14)
+        # 目标每 2 天、连续按周：一周覆盖 4 个（向上取整）窗口。
+        self.assertEqual(app.streak_period_target({"target_unit": "day", "target_every": 2}, monday.isoformat(), "week", 3), 12)
+        # 目标按周、连续按月：一个月覆盖它含有的周一起点数。
+        month_start = app.period_start("month", monday.isoformat())
+        end = app.period_shift("month", 1, month_start, 1)
+        weeks = sum(1 for _ in app.period_range("week", app.period_start("week", month_start), end))
+        self.assertEqual(app.streak_period_target(weekly, month_start, "month", 4), 4 * weeks)
+        # 目标=天、连续=天：同单位不放大。
+        self.assertEqual(app.streak_period_target(daily, monday.isoformat(), "day", 2), 2)
+
+    def test_cross_unit_streak_met_uses_scaled_target(self):
+        """目标按天 2 次、连续按周：整周做 2 次算未达标，做满 14 次才算达标。"""
+        app = self.app_module
+        item = {
+            "item_type": "check", "target_measure": "count", "target_unit": "day",
+            "target_every": 1, "count_days_once": 0, "week_target": 2,
+        }
+        monday = self.monday(1)
+        quota = app.streak_period_target(item, monday.isoformat(), "week", 2)
+        self.assertEqual(quota, 14)
+        two = {monday.isoformat(): [2, 0, 0]}
+        self.assertTrue(app.streak_window_met(item, two, monday.isoformat(), "week", quota) is False)
+        full = {(monday + timedelta(days=i)).isoformat(): [2, 0, 0] for i in range(7)}
+        self.assertTrue(app.streak_window_met(item, full, monday.isoformat(), "week", quota))
+
     def test_force_regrade_clears_cross_unit_streak_records(self):
         """加分连续链按 streak_unit 落账时，选该档 force 重算要能清掉它的尾巴。"""
         child = self.create_child()
@@ -2490,6 +2526,51 @@ class PointsManagerApiTests(unittest.TestCase):
         ]
         self.assertEqual(leftovers, [])
         self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_cross_unit_streak_does_not_pay_when_only_one_window_met(self):
+        """目标按天 2 次、连续按周：只做一天拿不到连续奖，做满整周才发。"""
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+
+        def new_item(name):
+            return self.client.post(
+                "/api/items/earn",
+                json={
+                    "name": name, "points": 1, "icon": "book.svg",
+                    "week_target": 2, "target_unit": "day", "streak_unit": "week",
+                    "streak_weeks": 2, "streak_bonus": 5,
+                },
+            ).get_json()
+
+        # 只在一周的第一天做 2 次：单窗达标，但整周 2 < 14，连续链不该发。
+        partial = new_item("半周")
+        self.backdate_rule(partial["id"], self.monday(2))
+        for weeks_back in (2, 1):
+            self.grant(partial["id"], weeks_back=weeks_back, times=2)
+        self.settle("week", self.monday(1).isoformat(), force=True)
+        self.assertEqual(self.streak_records("target_streak"), [])
+
+        # 每周七天各做 2 次：整周 14 >= 14，连续两周达标一次。
+        full = new_item("整周")
+        self.backdate_rule(full["id"], self.monday(2))
+        for weeks_back in (2, 1):
+            for day_offset in range(7):
+                day = self.monday(weeks_back) + timedelta(days=day_offset)
+                for _ in range(2):
+                    self.assertEqual(
+                        self.client.post(
+                            "/api/transactions",
+                            json={"kind": "earn", "item_id": full["id"], "date": day.isoformat()},
+                        ).status_code,
+                        201,
+                    )
+        self.settle("week", self.monday(1).isoformat(), force=True)
+        self.assertEqual(
+            [(row["title"], row["amount"]) for row in self.streak_records("target_streak")],
+            [("整周 连续 2 期", 5)],
+        )
+        self.client.delete(f"/api/items/earn/{partial['id']}")
+        self.client.delete(f"/api/items/earn/{full['id']}")
 
     def test_target_streak_keeps_its_cadence_past_the_lookback(self):
         child = self.create_child()
@@ -2854,6 +2935,43 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual(self.state()["total_points"], 3)
         self.client.delete(f"/api/items/earn/{item['id']}")
 
+    def test_streak_penalty_ignores_empty_windows_before_first_log_even_when_unmet(self):
+        """首条记录之前的空窗不算未达标：规则锚得多早都不该凭空多出连续罚。"""
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "空窗链",
+                "points": 3,
+                "icon": "book.svg",
+                "week_target": 2,
+                "streak_penalty_weeks": 2,
+                "streak_penalty": 5,
+            },
+        ).get_json()
+        self.backdate_rule(item["id"], self.monday(4))
+        # 只在最近一期做 1 次，仍未达标（目标 2）；前面 3 期完全没有记录。
+        self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"],
+            "date": (self.monday(1) + timedelta(days=1)).isoformat(),
+        })
+        self.settle()
+        self.assertEqual(self.streak_records("target_streak_penalty"), [])
+        self.assertEqual(self.state()["total_points"], 3)
+
+        # 再往前一期补一笔未达标记录，两期真正连续，才落一笔罚。
+        self.client.post("/api/transactions", json={
+            "kind": "earn", "item_id": item["id"],
+            "date": (self.monday(2) + timedelta(days=1)).isoformat(),
+        })
+        self.settle(force=True, period=self.monday(2).isoformat())
+        self.assertEqual(
+            [(row["title"], row["amount"]) for row in self.streak_records("target_streak_penalty")],
+            [("空窗链 连续 2 期", -5)],
+        )
+        self.client.delete(f"/api/items/earn/{item['id']}")
+
     def test_upgrade_moves_a_negative_streak_bonus_into_the_fine(self):
         item_id = self.client.post(
             "/api/items/earn",
@@ -2979,12 +3097,73 @@ class PointsManagerApiTests(unittest.TestCase):
         periods = self.client.get("/api/analytics?days=30").get_json()["item_periods"]
         earned = next(row for row in periods["items"]["earn"] if row["name"] == "计算题")
         cell = next(cell for cell in earned["cells"] if cell and cell["payout"])
-        self.assertEqual((cell["measure"], earned["total"]["count"], earned["total"]["quantity"]), ("quantity", 2, 27))
+        # 展示按达标窗口数：这一周够 10 个算 1 周达标，超额 17 个只发奖励不算多一周；结算仍按原始 27 个算 9 分。
+        self.assertEqual((cell["measure"], cell["measure_unit"], earned["total"]["count"], earned["total"]["quantity"]), ("quantity", "week", 2, 1))
         self.assertEqual((earned["total"]["coins"], earned["total"]["payout"]), (0, 9))
         # 奖励只计入奖惩分列，不进未达标汇总。
         self.assertEqual(periods["misses"], [])
         self.assertEqual([row["name"] for row in periods["items"]["deduct"] if row["name"] == "计算题"], [])
         self.client.delete(f"/api/items/earn/{item['id']}")
+
+    def test_quantity_badge_caps_each_window_without_touching_settlement(self):
+        """进度角标「今天 X/2」按封顶数量，分子分母同为数量；结算口径不变。"""
+        app = self.app_module
+        item = {
+            "name": "英语单词背诵",
+            "item_type": "check",
+            "target_measure": "quantity",
+            "target_unit": "day",
+            "target_every": 1,
+            "week_target": 2,
+            "count_days_once": 0,
+        }
+        per = {
+            "2026-12-01": [1, 4, 0],
+            "2026-12-02": [1, 4, 0],
+            "2026-12-03": [1, 4, 0],
+        }
+        self.assertEqual(app.completion_count(item, per), 12)
+        self.assertEqual(app.display_completion_count(item, per), 6)
+        self.assertEqual(app.display_completion_count(item, {"2026-12-01": [1, 4, 0]}), 2)
+        self.assertEqual(app.display_completion_count(item, {"2026-12-01": [1, 1, 0]}), 1)
+        week = dict(item, target_unit="week", week_target=10)
+        self.assertEqual(app.display_completion_count(week, {"2026-11-30": [1, 3, 0], "2026-12-02": [1, 5, 0]}), 8)
+        self.assertEqual(app.display_completion_count(week, {"2026-11-30": [1, 7, 0], "2026-12-02": [1, 5, 0]}), 10)
+        times = dict(item, target_measure="count")
+        self.assertEqual(app.display_completion_count(times, {"2026-12-01": [5, 0, 0]}), 5)
+        self.assertEqual(app.display_completion_count(dict(item, week_target=0), per), 12)
+
+    def test_quantity_period_stats_counts_met_windows_not_pieces(self):
+        """统计表格的数量完成量按达标窗口数：一天做再多只算 1 天，不做折算。"""
+        app = self.app_module
+        item = {
+            "name": "英语单词背诵",
+            "item_type": "check",
+            "target_measure": "quantity",
+            "target_unit": "day",
+            "target_every": 1,
+            "week_target": 2,
+            "count_days_once": 0,
+        }
+        # 一天 5 个（目标 2）只算 1 天，不能折算成 2 天。
+        self.assertEqual(app.met_window_count(item, {"2026-12-01": [1, 5, 0]}), 1)
+        # 连续三天各 4 个算 3 天，不是 6 个。
+        per = {"2026-12-01": [1, 4, 0], "2026-12-02": [1, 4, 0], "2026-12-03": [1, 4, 0]}
+        self.assertEqual(app.met_window_count(item, per), 3)
+        # 只有够目标的窗口才算，3 天里 2 天达标算 2 天。
+        self.assertEqual(app.met_window_count(item, {"2026-12-01": [1, 4, 0], "2026-12-02": [1, 4, 0], "2026-12-03": [1, 1, 0]}), 2)
+        # 一天 1 个未达标算 0 天。
+        self.assertEqual(app.met_window_count(item, {"2026-12-01": [1, 1, 0]}), 0)
+        # 周目标 10：整周合计 8 个不达标算 0 周，12 个达标算 1 周。
+        week = dict(item, target_unit="week", week_target=10)
+        self.assertEqual(app.met_window_count(week, {"2026-11-30": [1, 3, 0], "2026-12-02": [1, 5, 0]}), 0)
+        self.assertEqual(app.met_window_count(week, {"2026-11-30": [1, 7, 0], "2026-12-02": [1, 5, 0]}), 1)
+        # 结算口径始终用原始数量，不受达标窗口数影响。
+        self.assertEqual(app.completion_count(item, per), 12)
+        # 次数口径与没有目标的数量项目退回 completion_count。
+        times = dict(item, target_measure="count")
+        self.assertEqual(app.met_window_count(times, {"2026-12-01": [5, 0, 0]}), 5)
+        self.assertEqual(app.met_window_count(dict(item, week_target=0), per), 12)
 
     def test_quantity_completion_pays_plus_only_the_full_overshoot(self):
         child = self.create_child()
