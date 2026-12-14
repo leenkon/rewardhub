@@ -52,7 +52,7 @@ def generated_secret_key() -> str:
 # Compose 转发的是 "${SECRET_KEY:-}"，所以未设置时传来的是空串，而不是根本没有这个变量。
 SECRET_KEY = os.getenv("SECRET_KEY") or generated_secret_key()
 PASSWORD_ITERATIONS = 240_000
-APP_VERSION = "0.8.43"
+APP_VERSION = "0.8.44"
 CHILD_AVATARS = {"boy", "girl"}
 ADULT_AVATARS = {"adult-male", "adult-female"}
 
@@ -1677,6 +1677,13 @@ def item_target(item: sqlite3.Row | dict[str, Any]) -> tuple[str, int]:
     return unit, max(int(item["target_every"] or 1), 1)
 
 
+def item_window_bounds(item: sqlite3.Row | dict[str, Any], day: str) -> tuple[str, str]:
+    """某天所属目标窗口的左闭右开边界。"""
+    unit, every = item_target(item)
+    start = period_start(unit, day, every)
+    return start, period_shift(unit, every, start, 1)
+
+
 def item_type_of(item: sqlite3.Row | dict[str, Any]) -> str:
     """迁移前的库可能没有 type 列，读取时按勾选型兜底。"""
     if isinstance(item, dict):
@@ -1722,6 +1729,61 @@ def quantity_window_totals(
         start = period_start(unit, day, every)
         windows[start] = windows.get(start, 0) + int(tally[1])
     return quota, windows
+
+
+def quantity_window_earned(item: sqlite3.Row | dict[str, Any], tally: int) -> int:
+    """数量项目当期累计对应的应得积分：达标给一次基础分，超额每满 bonus_every 加一份。
+
+    录入时按当期累计实时结算，所以达标基础分只发一次，不是每个数量单位都给分。
+    """
+    target = int(item["week_target"] or 0)
+    if target <= 0 or tally < target:
+        return 0
+    every = max(int(item["bonus_every"] or 1), 1)
+    bonus = int(item["week_bonus"] or 0)
+    return abs(int(item["points"])) + ((tally - target) // every) * bonus
+
+
+def quantity_log_points(
+    conn: sqlite3.Connection, account_id: int, item: sqlite3.Row | dict[str, Any], day: str, new_quantity: int
+) -> int:
+    """数量项目本次录入补发的差额：当期累计应得减去当期录入记录已发，多退少补。"""
+    start, until = item_window_bounds(item, day)
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(quantity), 0) AS qty, COALESCE(SUM(amount), 0) AS amt
+        FROM records
+        WHERE account_id = ? AND item_kind = 'earn' AND item_id = ?
+          AND date >= ? AND date < ? AND source IN ('earn', 'manual')
+        """,
+        (account_id, int(item["id"]), start, until),
+    ).fetchone()
+    owed = quantity_window_earned(item, int(row["qty"]) + new_quantity)
+    return max(0, owed - int(row["amt"]))
+
+
+def rebalance_quantity_window(
+    conn: sqlite3.Connection, account_id: int, item: sqlite3.Row | dict[str, Any], day: str
+) -> None:
+    """撤销/补录改变数量后，按当期累计重排该窗口所有录入记录的得分，保证不重不漏。"""
+    start, until = item_window_bounds(item, day)
+    rows = conn.execute(
+        """
+        SELECT id, quantity FROM records
+        WHERE account_id = ? AND item_kind = 'earn' AND item_id = ?
+          AND date >= ? AND date < ? AND source IN ('earn', 'manual')
+        ORDER BY id
+        """,
+        (account_id, int(item["id"]), start, until),
+    ).fetchall()
+    running = 0
+    paid = 0
+    for row in rows:
+        running += int(row["quantity"] or 0)
+        owed = quantity_window_earned(item, running)
+        amount = max(0, owed - paid)
+        paid += amount
+        conn.execute("UPDATE records SET amount = ?, type = 'income' WHERE id = ?", (amount, row["id"]))
 
 
 def met_window_count(item: sqlite3.Row | dict[str, Any], per_date: dict[str, list[int]]) -> int:
@@ -1855,9 +1917,7 @@ def attach_target_stats(
     today = current_date()
     windows = {}
     for item in items:
-        unit, every = item_target(item)
-        start = period_start(unit, today, every)
-        windows[item["id"]] = (start, period_shift(unit, every, start, 1))
+        windows[item["id"]] = item_window_bounds(item, today)
     counts = completion_counts(conn, int(account_id), kind)
     for item in items:
         per_date = counts.get(item["id"], {})
@@ -1896,18 +1956,16 @@ def rule_items(conn: sqlite3.Connection, account_id: int | None = None) -> list[
 
 
 def target_bonus(item: dict[str, Any], tally: int) -> tuple[str, int] | None:
-    """数量口径的项目达标后先付一次分值，超出目标每满 bonus_every 再加一份奖励；次数口径只付超额部分。"""
+    """期末超额奖励（次数口径）。数量口径的基础分与超额都在录入时按累计结算，期末不再发。"""
+    if is_quantity(item):
+        return None
     every = max(int(item["bonus_every"] or 1), 1)
     bonus = int(item["week_bonus"] or 0)
     target = int(item["week_target"])
-    over = tally - target
-    # 具体是哪条规则发的钱由记录的 source 承担，标题只写项目和它相对目标的计数。
-    title = f"{item['name']} {tally}/{target}"
-    if is_quantity(item):
-        payout = int(item["points"]) + (over // every) * bonus if over >= 0 else 0
-        return (title, payout) if payout else None
-    times = over // every if bonus and over > 0 else 0
-    return (title, times * bonus) if times else None
+    times = (tally - target) // every if bonus and tally > target else 0
+    if not times:
+        return None
+    return f"{item['name']} {tally}/{target}", times * bonus
 
 
 def add_settlement_record(
@@ -2280,9 +2338,15 @@ def settle_target_rules(
             if origin:
                 # 相位从规则起点数，写入却不早于首条记录：首条之前的空窗没有记录，不能算未达标。
                 streak_windows = list(period_range(streak_unit, origin, period_start(streak_unit, today), 1))
-                settle_earn_streak(
-                    conn, account_id, item, per_date, streak_windows, timestamp, max(write_from, floor, first)
+                # 连续链是独立族，写入地板只按自己的单位/source 算；沿用目标单位地板会跨单位错配相位、吞掉该发的奖。
+                streak_write_from = max(
+                    lookback_floor(streak_unit, 1, today),
+                    settled_floor(
+                        conn, account_id, kind, item_id, streak_unit, 1,
+                        (TARGET_STREAK_SOURCE, TARGET_STREAK_PENALTY_SOURCE), False,
+                    ),
                 )
+                settle_earn_streak(conn, account_id, item, per_date, streak_windows, timestamp, streak_write_from)
 
 
 def streak_origin(unit: str, every: int, today: str, rule_set_at: str | None) -> str:
@@ -4070,6 +4134,7 @@ def create_transaction():
             transaction_type = "income"
             item_kind = None
             quantity = 0
+            quantity_item: Any = None
             duration = 0
             on_time: int | None = None
             raw_item_id = payload.get("item_id")
@@ -4082,9 +4147,9 @@ def create_transaction():
                     name, points_value = noted_title(name, item["name"]), item["points"]
                     item_kind = "earn"
                 if item is not None and is_quantity(item):
-                    # 数量口径的项目只记录做了多少；分值要等窗口结算才到账。
+                    # 数量按当期累计实时补差；录入当下就得分，不必等窗口结算。
                     quantity = positive_int(payload.get("quantity") or 0, "数量")
-                    amount = 0
+                    quantity_item = item
                 elif item is not None:
                     amount, on_time, duration = log_values_for_item(item, item_kind, payload.get("duration"))
                     if amount > 0 and user["role"] == "child":
@@ -4131,7 +4196,7 @@ def create_transaction():
                     name = f"补录：{noted_title(name, item['name'])}"
                     if manual_kind == "earn" and is_quantity(item):
                         quantity = positive_int(payload.get("quantity"), "数量")
-                        amount = 0
+                        quantity_item = item
                     else:
                         amount, on_time, duration = log_values_for_item(item, item_kind, payload.get("duration"))
                         transaction_type = "income" if amount >= 0 else "expense"
@@ -4149,6 +4214,9 @@ def create_transaction():
             transaction_time = str(payload.get("time") or current_time())[:5]
             if not name:
                 name = transaction_date
+            if quantity_item is not None:
+                amount = quantity_log_points(conn, account_id, quantity_item, transaction_date, quantity)
+                transaction_type = "income"
             if user["role"] == "child" and amount < 0 and kind not in ("exchange", "cash_exchange", "earn"):
                 return api_error("孩子账号不能扣除积分", 403)
             if item_kind == "earn":
@@ -4201,6 +4269,9 @@ def create_transaction():
             if kind in ("exchange", "cash_exchange") and get_balance(conn, account_id) < 0:
                 conn.rollback()
                 return api_error("积分不足", 409)
+            # 数量项目补录到历史窗口时，按当期累计重排整窗的录入分，保证先后的记录不重不漏。
+            if quantity_item is not None:
+                rebalance_quantity_window(conn, account_id, quantity_item, transaction_date)
             # 在下面这串应答之前先重算，让应答里的角标和发放已经包含这条记录。
             regrade_after_log(conn, account_id, item_kind, item_id, transaction_date)
             return jsonify({"record_id": record_id, **state_payload(conn, user)}), 201
@@ -4240,12 +4311,26 @@ def approve_request(request_id: int):
         if point_request["amount"] < 0 and get_balance(conn, point_request["account_id"]) < abs(point_request["amount"]):
             conn.rollback()
             return api_error("当前积分不足，无法通过兑换申请", 409)
+        approved_amount = int(point_request["amount"])
+        approved_quantity_item = None
+        # 数量项目按审批当刻的当期累计补差，避免同一当期的多笔申请各自拿提交时的旧快照重复计分。
+        if point_request["item_kind"] == "earn" and point_request["item_id"] and point_request["quantity"]:
+            item_row_local = conn.execute(
+                f"SELECT * FROM {SCORING_TABLE} WHERE direction = 'earn' AND id = ?", (point_request["item_id"],)
+            ).fetchone()
+            if item_row_local is not None and is_quantity(item_row_local):
+                child_id = int(point_request["account_id"])
+                eff = effective_item(conn, "earn", item_row_local, child_id)
+                approved_quantity_item = eff
+                approved_amount = quantity_log_points(
+                    conn, child_id, eff, point_request["date"], int(point_request["quantity"])
+                )
         insert_record(
             conn,
             int(point_request["account_id"]),
             point_request["title"],
-            int(point_request["amount"]),
-            point_request["type"],
+            approved_amount,
+            "income" if approved_amount >= 0 else "expense",
             point_request["date"],
             point_request["time"],
             item_kind=point_request["item_kind"],
@@ -4255,6 +4340,8 @@ def approve_request(request_id: int):
             duration=point_request["duration"] or 0,
             on_time=point_request["on_time"],
         )
+        if approved_quantity_item is not None:
+            rebalance_quantity_window(conn, int(point_request["account_id"]), approved_quantity_item, point_request["date"])
         # 审批通过的记录可能落在一个已经闭合的窗口里，所以它和别的记录一样重算自己的项目。
         regrade_after_log(
             conn,
@@ -4298,7 +4385,17 @@ def undo_transaction(record_id: int):
             return api_error("积分记录不存在", 404)
         if removed["source"] in STREAK_SOURCES:
             return api_error("连续奖惩记录不能单独撤销，请用首页的重新核算调整", 409)
+        # 数量项目撤销后要按当期累计重排剩余录入记录的得分，先判断它是不是数量项目。
+        quantity_row = None
+        if removed["item_kind"] == "earn" and removed["item_id"]:
+            candidate = conn.execute(
+                f"SELECT * FROM {SCORING_TABLE} WHERE direction = 'earn' AND id = ?", (removed["item_id"],)
+            ).fetchone()
+            if candidate is not None and is_quantity(candidate):
+                quantity_row = effective_item(conn, "earn", candidate, account_id)
         conn.execute("DELETE FROM records WHERE id = ? AND account_id = ?", (record_id, account_id))
+        if quantity_row is not None:
+            rebalance_quantity_window(conn, account_id, quantity_row, removed["date"])
         # 撤掉结算发的那笔不重算——重算会照水位原样补回；撤掉普通发放才要重算它所在的窗口。
         if removed["source"] not in AUTO_SETTLEMENT_SOURCES:
             regrade_after_log(conn, account_id, removed["item_kind"], removed["item_id"], removed["date"])

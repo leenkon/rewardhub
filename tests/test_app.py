@@ -1277,10 +1277,10 @@ class PointsManagerApiTests(unittest.TestCase):
             (cells[plain["id"]]["measure"], cells[plain["id"]]["count"], cells[plain["id"]]["quantity"], cells[plain["id"]]["coins"]),
             ("count", 1, 0, 3),
         )
-        # 数量口径的展示封顶到目标（week_target=1），录入 4 个也只显示 1，超额只算奖励。
+        # 数量口径的展示封顶到目标（week_target=1），录入 4 个也只显示 1，超额只算奖励；录入即得 3 分基础分。
         self.assertEqual(
             (cells[target["id"]]["measure"], cells[target["id"]]["count"], cells[target["id"]]["quantity"], cells[target["id"]]["coins"]),
-            ("quantity", 1, 1, 0),
+            ("quantity", 1, 1, 3),
         )
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -3086,20 +3086,20 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual([row for row in self.settle()["records"] if row["source"] == "weekly_bonus"], [])
         self.assertEqual(self.submit_earn(item["id"], date=(self.monday(1) + timedelta(days=3)).isoformat(), quantity=20).status_code, 201)
 
-        # 录入本身零分；27 个结出 3 分完成分，另按超出目标的 17 个每满 5 个加 2 分。
-        self.assertEqual([(row["amount"], row["quantity"]) for row in self.earn_logs()], [(0, 20), (0, 7)])
+        # 录入即得分：先录 7 个未达标得 0；再录 20 个使累计达 27，补到基础 3 + 超额 (27-10)//5*2=6，共 9。
+        self.assertEqual([(row["amount"], row["quantity"]) for row in self.earn_logs()], [(9, 20), (0, 7)])
         bonuses = [row for row in self.settle()["records"] if row["source"] == "weekly_bonus"]
-        self.assertEqual([(row["title"], row["amount"]) for row in bonuses], [("计算题 27/10", 9)])
+        self.assertEqual(bonuses, [])
         self.assertEqual(self.state()["total_points"], 9)
-        self.assertEqual(len(self.state()["records"]), len(bonuses) + 2)
+        self.assertEqual(len(self.state()["records"]), 2)
 
-        # 零分记录照样算完成，但只有结算出来的奖金才带积分。
+        # 录入分进 coins，期末不再重复发 payout。
         periods = self.client.get("/api/analytics?days=30").get_json()["item_periods"]
         earned = next(row for row in periods["items"]["earn"] if row["name"] == "计算题")
-        cell = next(cell for cell in earned["cells"] if cell and cell["payout"])
-        # 展示按达标窗口数：这一周够 10 个算 1 周达标，超额 17 个只发奖励不算多一周；结算仍按原始 27 个算 9 分。
+        cell = next(cell for cell in earned["cells"] if cell and cell["coins"])
+        # 展示按达标窗口数：这一周够 10 个算 1 周达标，超额 17 个只发奖励不算多一周。
         self.assertEqual((cell["measure"], cell["measure_unit"], earned["total"]["count"], earned["total"]["quantity"]), ("quantity", "week", 2, 1))
-        self.assertEqual((earned["total"]["coins"], earned["total"]["payout"]), (0, 9))
+        self.assertEqual((earned["total"]["coins"], earned["total"]["payout"]), (9, 0))
         # 奖励只计入奖惩分列，不进未达标汇总。
         self.assertEqual(periods["misses"], [])
         self.assertEqual([row["name"] for row in periods["items"]["deduct"] if row["name"] == "计算题"], [])
@@ -3176,12 +3176,14 @@ class PointsManagerApiTests(unittest.TestCase):
             day = (self.monday(weeks_back) + timedelta(days=1)).isoformat()
             self.assertEqual(self.submit_earn(item["id"], date=day, quantity=quantity).status_code, 201)
 
-        # 每个闭合窗口发 2 分完成分，只有超出目标的数量才计分，所以 3 个不加、6 个加 2。
-        bonuses = [row for row in self.settle()["records"] if row["source"] == "weekly_bonus"]
+        # 录入即得分：达标给一次 2 分基础分，超额每满 2 个加 1 分，所以 3 个得 2、6 个得 4。
+        # 期末不再重复发基础分，weekly_bonus 为空。
         self.assertEqual(
-            [(row["title"], row["amount"]) for row in bonuses],
-            [("英语单词背诵 6/2", 4), ("英语单词背诵 3/2", 2)],
+            sorted((row["quantity"], row["amount"]) for row in self.earn_logs()),
+            [(3, 2), (6, 4)],
         )
+        bonuses = [row for row in self.settle()["records"] if row["source"] == "weekly_bonus"]
+        self.assertEqual(bonuses, [])
         self.assertEqual(self.state()["total_points"], 6)
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -3318,14 +3320,14 @@ class PointsManagerApiTests(unittest.TestCase):
         self.assertEqual(self.manual_entry(item_kind="earn", item_id=item["id"], date=day).status_code, 400)
         response = self.manual_entry(item_kind="earn", item_id=item["id"], quantity=12, date=day)
         self.assertEqual(response.status_code, 201)
-        # 补录本身不带积分；闭合窗口发出 3 分完成奖励，超出目标 2 个还够不上每 5 个一档。
+        # 录入即得分：12 个达标给 3 分基础奖励，超额 2 个够不上每 5 个一档；期末不再重复发。
         self.assertEqual(
             [(row["title"], row["amount"], row["quantity"]) for row in self.manual_logs(response.get_json())],
-            [("补录：错题整理", 0, 12)],
+            [("补录：错题整理", 3, 12)],
         )
         settled = self.settle()
         bonuses = [row for row in settled["records"] if row["source"] == "weekly_bonus"]
-        self.assertEqual([(row["title"], row["amount"]) for row in bonuses], [("错题整理 12/10", 3)])
+        self.assertEqual(bonuses, [])
         self.assertEqual(settled["total_points"], 3)
         self.client.delete(f"/api/items/earn/{item['id']}")
 
@@ -4073,6 +4075,110 @@ class PointsManagerApiTests(unittest.TestCase):
         miss = self.client.get("/static/illustrations/missing-icon.svg")
         self.assertEqual(miss.status_code, 404)
         self.assertNotEqual(miss.headers.get("Cache-Control"), "public, max-age=86400")
+
+    def _screenshot_rule_item(self):
+        """截图那条规则：每次+1、每周4次、未达标-5、连续2周达标+20/未达标-20、无超额奖。"""
+        child = self.create_child()
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "背单词", "points": 1, "icon": "book.svg",
+                "week_target": 4, "week_penalty": 5, "week_bonus": 0, "bonus_every": 1,
+                "target_unit": "week", "target_every": 1, "target_measure": "count", "count_days_once": 0,
+                "streak_weeks": 2, "streak_bonus": 20, "streak_unit": "week",
+                "streak_penalty_weeks": 2, "streak_penalty": 20,
+            },
+        ).get_json()
+        self.backdate_rule(item["id"], self.monday(6))
+        return item["id"]
+
+    def test_screenshot_rule_composes_streak_and_penalty(self):
+        """截图规则：连续3周达标得基础12+连续奖20=32，达标/未达标/达标不触发连续奖。"""
+        item = self._screenshot_rule_item()
+        for wb in (3, 2, 1):
+            self.grant(item, weeks_back=wb, times=4)
+        self.assertEqual(self.state()["total_points"], 32)
+        self.assertEqual(
+            [(r["title"], r["amount"]) for r in self.streak_records("target_streak")],
+            [("背单词 连续 2 期", 20)],
+        )
+        # 重排成达标/未达标/达标：打断连续链，只剩未达标罚。
+        with type(self).connection() as conn:
+            conn.execute("DELETE FROM records WHERE item_kind='earn' AND item_id=?", (item,))
+            conn.execute("DELETE FROM weekly_settlements WHERE item_kind='earn' AND item_id=?", (item,))
+        for wb, times in ((3, 4), (2, 2), (1, 4)):
+            self.grant(item, weeks_back=wb, times=times)
+        self.assertEqual(self.state()["total_points"], 5)  # 基础10 - 未达标5
+        self.assertEqual(self.streak_records("target_streak"), [])
+
+    def test_more_work_never_means_more_penalty(self):
+        """都未达标时做得更多的孩子绝不能扣更多（历史顽疾回归）。"""
+        app = self.app_module
+        totals = {}
+        for name, times in (("kid_a", 2), ("kid_b", 3)):
+            child = self.create_child(username=name, display_name=name)
+            self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+            item = self.client.post(
+                "/api/items/earn",
+                json={
+                    "name": "背单词", "points": 1, "icon": "book.svg",
+                    "week_target": 4, "week_penalty": 5, "week_bonus": 0, "streak_bonus": 0,
+                    "streak_penalty_weeks": 2, "streak_penalty": 20,
+                },
+            ).get_json()
+            self.backdate_rule(item["id"], self.monday(6))
+            for wb in (3, 2, 1):
+                self.grant(item["id"], weeks_back=wb, times=times)
+            self.settle()
+            totals[name] = self.state()["total_points"]
+            with type(self).connection() as conn:
+                conn.execute("DELETE FROM records WHERE item_kind='earn' AND item_id=?", (item["id"],))
+                conn.execute("DELETE FROM weekly_settlements WHERE item_kind='earn' AND item_id=?", (item["id"],))
+                conn.execute("DELETE FROM score_items WHERE id=?", (item["id"],))
+                conn.execute("DELETE FROM accounts WHERE id=?", (child["id"],))
+        self.assertEqual(totals, {"kid_a": -29, "kid_b": -26})
+        self.assertGreater(totals["kid_b"], totals["kid_a"])
+
+    def test_streak_quota_scales_only_across_units(self):
+        """连续期达标线：跨单位按覆盖的目标窗口数放大，同单位保持原值。"""
+        app = self.app_module
+        monday = self.monday(1).isoformat()
+        self.assertEqual(app.streak_period_target({"target_unit": "day", "target_every": 1}, monday, "week", 2), 14)
+        self.assertEqual(app.streak_period_target({"target_unit": "week", "target_every": 1}, monday, "week", 4), 4)
+
+    def test_cross_unit_streak_write_floor_uses_streak_unit(self):
+        """季度目标+年度连续：连续链的写入地板必须按年度算，不能沿用季度目标水位挡掉相位落在上一年的奖。"""
+        app = self.app_module
+        child = self.create_child(username="qyk", display_name="qyk")
+        self.client.post("/api/auth/select-child", json={"child_id": child["id"]})
+        item = self.client.post(
+            "/api/items/earn",
+            json={
+                "name": "季度年度", "points": 1, "icon": "book.svg",
+                "week_target": 2, "week_penalty": 0, "week_bonus": 0,
+                "target_unit": "quarter", "target_every": 1, "target_measure": "count", "count_days_once": 0,
+                "streak_unit": "year", "streak_weeks": 2, "streak_bonus": 7,
+                "streak_penalty_weeks": 0, "streak_penalty": 0,
+            },
+        ).get_json()
+        # 最近三个完整年度，每年做够放大后的达标线（一年覆盖 4 季 × 目标 2 = 8）。
+        this_year = app.period_start("year", date.today().isoformat())
+        years = [app.period_shift("year", 1, this_year, -i) for i in (3, 2, 1)]
+        for y in years:
+            for _ in range(8):
+                self.assertEqual(
+                    self.client.post("/api/transactions", json={"kind": "earn", "item_id": item["id"], "date": y}).status_code,
+                    201,
+                )
+        self.backdate_rule(item["id"], date.fromisoformat(years[0]) - timedelta(days=30))
+        self.state()  # 惰性结算
+        # 年度连续回看下界是 2 年，链从中间那年起算；连续 2 年达标在中间那年末发一次。
+        payouts = self.streak_records(app.TARGET_STREAK_SOURCE)
+        self.assertEqual(
+            [(r["date"], r["amount"]) for r in payouts],
+            [(app.period_end("year", years[1]), 7)],
+        )
 
 
 class ItemLibraryMigrationTests(unittest.TestCase):

@@ -535,7 +535,8 @@ function renderItemList(container, items, kind, mode) {
     const dayCount = Number((item.day_counts || {})[tallyDate] || 0);
     const weekTarget = Number(item.week_target || 0);
     const byQuantity = isQuantityItem(item, kind);
-    const badge = dayCount ? `<small class="count-badge">${pointSign}${dayCount}</small>` : "";
+    // 数量角标是「今天录了几个」，单个数量不等于固定分（分按当期累计补差），写成 +3 会被误读成得分。
+    const badge = dayCount ? `<small class="count-badge">${byQuantity ? `${dayCount}个` : `${pointSign}${dayCount}`}</small>` : "";
     const weekNote = weekTarget ? `<span class="week-chip">${targetPeriodText(item, true)} ${Number(item.week_count || 0)}/${weekTarget}</span>` : "";
     const pointClass = kind === "deduct" || isExchange ? "expense" : "income";
     let pointsNote = byQuantity ? "" : `<span class="item-points ${pointClass}">${pointSign}${pointsText(actualPoints)}</span>`;
